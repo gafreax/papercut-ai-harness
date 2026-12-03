@@ -128,6 +128,22 @@ suite() { # <preflight script>
   check "old login not needed: --warn exits 0" "0 0" "$rc $(lines $sb/notified)"
   rm -rf "$sb"
 
+  # While the run waits for a human the store does not change, and each try
+  # of the unless can take a minute: it runs once, before the wait.
+  sb="$(mktemp -d)"; make_config "$sb" '{unless: ("print x >>" + $sb + "/unless-runs; false")}'
+  ( sleep 4; touch "$sb/valid" ) &
+  zsh "$script" --wait --config "$sb/config.json" --log "$sb/log"; rc=$?
+  wait
+  check "unless during a wait: runs once, then the login ends the wait" "0 1" "$rc $(lines $sb/unless-runs)"
+  rm -rf "$sb"
+
+  # The unless has its own deadline, not the check's.
+  sb="$(mktemp -d)"; make_config "$sb" '{unless: "sleep 3"}'
+  jq '.preflight.unless_timeout_seconds = 1' "$sb/config.json" >"$sb/c2" && mv "$sb/c2" "$sb/config.json"
+  zsh "$script" --warn --config "$sb/config.json" --log "$sb/log"; rc=$?
+  check "unless past its deadline: the check is needed" 1 $rc
+  rm -rf "$sb"
+
   # A valid login never pays for the unless (it can take a minute).
   sb="$(mktemp -d)"; make_config "$sb" '{unless: ("touch " + $sb + "/unless-ran")}'; touch "$sb/valid"
   zsh "$script" --warn --config "$sb/config.json" --log "$sb/log"; rc=$?
@@ -162,6 +178,8 @@ mutate "every check reports valid" 's/^      if run_test "\$test"; then ok=1; br
 # The 2026-11-25 failure, exactly: only the test is looked at, not the age.
 mutate "login age ignored" 's/^    if (( ok )) \&\& \[\[ -n "\$max_age" \]\]; then/    if false; then/' || caught=0
 mutate "unless ignored" 's/^  \[\[ -n "\$2" \]\] \&\& (( EVAL_UNLESS )) || return 1/  return 1/' || caught=0
+mutate "unless rerun on every poll" 's/^EVAL_UNLESS=0$/EVAL_UNLESS=1/' || caught=0
+mutate "unless under the check's deadline" 's/^  if run_test "\$2" "\$UNLESS_TIMEOUT"; then/  if run_test "$2"; then/' || caught=0
 mutate "unless always passes" 's/^  if run_test "\$2" "\$UNLESS_TIMEOUT"; then/  if true; then/' || caught=0
 
 print -r -- ""

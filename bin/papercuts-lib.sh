@@ -1,8 +1,41 @@
 #!/bin/zsh
-# papercuts-lib.sh — decisions the runner makes about the world after a run,
-# kept out of papercuts-daily.sh so they can be called and checked on their
-# own. Sourced, not executed. Every function expects the caller to define
-# `log` (the runner's goes to the day's log file).
+# papercuts-lib.sh — decisions the runner makes about the world, before and
+# after a run, kept out of papercuts-daily.sh so they can be called and
+# checked on their own. Sourced, not executed. Every function expects the
+# caller to define `log` (the runner's goes to the day's log file).
+
+# --------------------------------------------------------------------------
+# Can this run do without the registry login?
+# --------------------------------------------------------------------------
+# Returns 0 only when it surely can: any other status, an error included,
+# means log in, so a bug here costs a login and never a run. The login is only needed to
+# download packages the local store does not have; from 2026-11-28 to 11-30
+# the run waited every day for a login it did not need. With
+# verify.registry_login_unless_offline, the base branch is installed in a
+# throwaway worktree (bin/offline-probe.sh) with the workers' own install
+# command, under the preflight's `unless` deadline. Anything unexpected —
+# the flag off, no offline install configured, the probe failing — means the
+# login is needed, as before.
+registry_login_skippable() { # <config> <install command> <checkout> <harness dir>
+  local config="$1" install="$2" checkout="$3" harness="$4" base timeout out rc
+  [[ "$(jq -r '.verify.registry_login_unless_offline // false' "$config")" == "true" ]] || return 1
+  if [[ -z "$(jq -r '.verify.offline_install // empty' "$config")" || -z "$install" ]]; then
+    log "WARN: verify.registry_login_unless_offline needs verify.offline_install — logging in"
+    return 1
+  fi
+  base="$(jq -r '.project.base_branch // "main"' "$config")"
+  timeout="$(jq -r '.preflight.unless_timeout_seconds // 300' "$config")"
+  out="$(zsh "$harness/bin/offline-probe.sh" --install "$install" --base "$base" \
+           --timeout "$timeout" "$checkout" 2>&1)"
+  rc=$?
+  print -r -- "$out" | while IFS= read -r line; do log "  $line"; done
+  if (( rc == 0 )); then
+    log "registry login not needed: the base branch installs without it"
+    return 0
+  fi
+  log "registry login needed: the base branch does not install without it"
+  return 1
+}
 
 # --------------------------------------------------------------------------
 # Is a branch still waiting to be published?

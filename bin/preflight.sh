@@ -96,10 +96,10 @@ export PAPERCUTS_HARNESS_DIR="$HARNESS_DIR"
 run_test() {
   local cmd="$1" timeout="${2:-$CHECK_TIMEOUT}"
   zsh -c "$cmd" >>"$LOG" 2>&1 &
-  local pid=$! waited=0
+  local pid=$! started=$EPOCHREALTIME
   while kill -0 $pid 2>/dev/null; do
-    (( waited >= timeout )) && { kill $pid 2>/dev/null; wait $pid 2>/dev/null; return 124; }
-    sleep 1; (( waited++ ))
+    (( EPOCHREALTIME - started >= timeout )) && { kill $pid 2>/dev/null; wait $pid 2>/dev/null; return 124; }
+    sleep 0.2
   done
   wait $pid
 }

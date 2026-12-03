@@ -221,6 +221,8 @@ subst '{{REPO_NOTES}}'       "$repo_notes"
 subst '{{PR_LABELS}}'        "$(jq -r '.pull_request.labels // [] | join(", ") | if . == "" then "none" else . end' "$CONFIG")"
 
 print -r -- "$template" >"$RUN_DIR/prompt.md"
+# The runner probes the base branch with the very command the workers get.
+print -r -- "$install_cmd" >"$RUN_DIR/install-cmd"
 
 # --------------------------------------------------------------------------
 # sandbox-settings.json

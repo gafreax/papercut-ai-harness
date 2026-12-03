@@ -378,27 +378,11 @@ fi
 # failed login aborts: an install that 401s inside a worktree would otherwise
 # surface only as one more failed item.
 REGISTRY_LOGIN="$(cfg '.verify.registry_login')"
-# The login is only needed to download packages the local store does not
-# have. With verify.registry_login_unless_offline, the base branch is first
-# installed in a throwaway worktree with the same command the workers get
-# (render.sh builds it the same way); if that works, no login, no refresher.
-# From 2026-11-28 to 11-30 the run waited every day for a login it did not
-# need.
-if [[ -n "$REGISTRY_LOGIN" && "$(cfg '.verify.registry_login_unless_offline')" == "true" ]]; then
-  offline_install="$(cfg '.verify.offline_install')"
-  if [[ -z "$offline_install" ]]; then
-    log "WARN: verify.registry_login_unless_offline needs verify.offline_install — logging in"
-  else
-    probe_install="$(cfg '.verify.install')"
-    probe_install="$offline_install${probe_install:+ || $probe_install}"
-    if zsh "$HARNESS_DIR/bin/offline-probe.sh" --install "$probe_install" \
-         --base "$(cfg '.project.base_branch')" "$CHECKOUT" >>"$LOG" 2>&1; then
-      log "registry login not needed: the base branch installs without it"
-      REGISTRY_LOGIN=""
-    else
-      log "registry login needed: the base branch does not install without it (see offline-probe above)"
-    fi
-  fi
+# Not needed on days the base branch installs from the local package store
+# (see registry_login_skippable in bin/papercuts-lib.sh).
+if [[ -n "$REGISTRY_LOGIN" ]] \
+   && registry_login_skippable "$CONFIG" "$(<"$RUN_DIR/install-cmd")" "$CHECKOUT" "$HARNESS_DIR"; then
+  REGISTRY_LOGIN=""
 fi
 if [[ -n "$REGISTRY_LOGIN" ]]; then
   registry_login() { ( cd "$CHECKOUT" && eval "$REGISTRY_LOGIN" ) >>"$LOG" 2>&1; }

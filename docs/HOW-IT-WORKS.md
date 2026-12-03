@@ -235,12 +235,18 @@ Three settings use it:
   so they go to the registry only for what the store lacks. The run's
   permissions allow the chain and each half.
 - A preflight check's `unless`: a command that runs only when the check is
-  about to fail. If it exits 0 the check passes as "not needed". Point it at
-  the probe and an expired registry login no longer stops the run while the
-  store is enough.
+  about to fail, once, before any wait, under its own deadline
+  (`preflight.unless_timeout_seconds`). If it exits 0 the check passes as
+  "not needed". Point it at the probe, with the workers' install chain, and
+  an expired registry login no longer stops the run while the store is
+  enough. The check-only job runs with launchd's PATH, without the runner's
+  version-manager shims, so the command should call the package manager
+  through the version manager.
 - `verify.registry_login_unless_offline`: the runner probes the checkout with
-  the workers' install command and skips `registry_login` (and its refresher)
-  when that works.
+  the workers' install command (render.sh writes it to the run directory) and
+  skips `registry_login` and its refresher when that works. Anything less
+  than a clean pass, an error included, means log in
+  (`registry_login_skippable` in bin/papercuts-lib.sh).
 
 When the store is not enough the probe fails, prints the last lines of the
 install (which name what is missing), and everything behaves as before: the
@@ -254,7 +260,9 @@ install after **any** lockfile change on the base branch needs the registry,
 private packages included, even when the change only bumped a public one. An
 online install of the new lockfile on the same machine, during the day while
 the login is valid, settles it for the next run. `tests/offline-probe.sh`
-covers the probe with stub repositories and two mutants.
+(the probe, its deadline included), `tests/registry-login.sh` (the runner's
+decision) and `tests/preflight.sh` (`unless`) cover this with stub
+repositories and mutants.
 
 ## Rehearsal mode
 

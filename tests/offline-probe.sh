@@ -11,8 +11,7 @@
 #
 # Usage: tests/offline-probe.sh
 # It runs the suite against bin/offline-probe.sh (must pass), then against a
-# copy that never fetches (must fail) and one that installs in the checkout
-# instead of the base branch (must fail).
+# copy per broken behaviour (each must fail), listed at the bottom.
 
 set -uo pipefail
 HERE="${0:A:h}"
@@ -65,6 +64,15 @@ suite() { # <probe script>
   zsh "$script" --install "$install" "$sb/a" "$sb/b" >"$sb/out" 2>&1; rc=$?
   check "second checkout cannot install: exits 1" 1 $rc
 
+  # An install that hangs (a dead network) is stopped at the deadline, with
+  # everything it started.
+  zsh "$script" --timeout 1 --install "sh -c 'sleep 4 & sleep 4'; touch $sb/finished" "$sb/a" >"$sb/out" 2>&1; rc=$?
+  sleep 1
+  check "install past the deadline: exits 1" 1 $rc
+  check "install past the deadline: never finished, nothing left running" "no 0" \
+    "$([[ -e $sb/finished ]] && print yes || print no) $(pgrep -f 'sleep 4' | wc -l | tr -d ' ')"
+  check "install past the deadline: no temporary worktree left behind" 1 "$(worktrees $sb/a)"
+
   zsh "$script" "$sb/a" >/dev/null 2>&1; rc=$?
   check "no install command: usage error" 2 $rc
   rm -rf "$sb"
@@ -88,6 +96,7 @@ mutate() { # <label> <sed expression>
 
 caught=1
 mutate "never fetches" 's/^  git -C "\$CO" fetch -q origin "\$BASE"/  true/' || caught=0
+mutate "deadline ignored" 's/^    if (( TIMEOUT > 0 \&\& EPOCHREALTIME - started >= TIMEOUT )); then/    if false; then/' || caught=0
 mutate "installs in the checkout" 's/^  ( cd "\$TMP\/wt" \&\& /  ( cd "$CO" \&\& /' || caught=0
 
 print -r -- ""

@@ -20,17 +20,22 @@
 # manager's `exec`, say) and may be a fallback chain such as
 # `<install> --offline || <install>`.
 #
-# Usage: offline-probe.sh --install CMD [--base BRANCH] <checkout> [<checkout> ...]
+# --timeout SECONDS bounds each install (0, the default, means none): an
+# install that hangs on a dead network must not hold up the run.
+#
+# Usage: offline-probe.sh --install CMD [--base BRANCH] [--timeout SECONDS] <checkout>...
 
 set -u
+zmodload zsh/datetime
 
-usage() { print -r -- "usage: offline-probe.sh --install CMD [--base BRANCH] <checkout>..." >&2; exit 2; }
-INSTALL="" BASE="main"
+usage() { print -r -- "usage: offline-probe.sh --install CMD [--base BRANCH] [--timeout SECONDS] <checkout>..." >&2; exit 2; }
+INSTALL="" BASE="main" TIMEOUT=0
 typeset -a CHECKOUTS
 while (( $# )); do
   case "$1" in
     --install) (( $# >= 2 )) || usage; INSTALL="$2"; shift ;;
-    --base)    (( $# >= 2 )) || usage; BASE="$2"; shift ;;
+    --base)    (( $# >= 2 )) || usage; BASE="${2:-main}"; shift ;;
+    --timeout) [[ "${2:-}" == <-> ]] || usage; TIMEOUT="$2"; shift ;;
     -*)        usage ;;
     *)         CHECKOUTS+=("${1/#\~/$HOME}") ;;
   esac
@@ -38,20 +43,37 @@ while (( $# )); do
 done
 [[ -n "$INSTALL" && ${#CHECKOUTS} -gt 0 ]] || usage
 
-# The temporary worktree must not outlive the probe, also when the preflight
-# kills it at its deadline.
-TMP="" CO=""
+# Neither the install nor the temporary worktree may outlive the probe, also
+# when the preflight kills it at its deadline. A script has no job control,
+# so the install cannot get a process group of its own: its process tree is
+# walked instead, children first, so the package manager's workers go too.
+TMP="" CURRENT_CHECKOUT="" INSTALL_PID=""
+kill_tree() {
+  local child
+  for child in $(pgrep -P "$1"); do kill_tree "$child"; done
+  kill -TERM "$1" 2>/dev/null
+}
+stop_install() {
+  [[ -n "$INSTALL_PID" ]] || return 0
+  kill_tree "$INSTALL_PID"
+  wait "$INSTALL_PID" 2>/dev/null
+  INSTALL_PID=""
+}
 cleanup() {
+  stop_install
   [[ -n "$TMP" ]] || return 0
-  [[ -n "$CO" ]] && git -C "$CO" worktree remove --force "$TMP/wt" >/dev/null 2>&1
+  git -C "$CURRENT_CHECKOUT" worktree remove --force "$TMP/wt" >/dev/null 2>&1
   rm -rf "$TMP"
-  [[ -n "$CO" ]] && git -C "$CO" worktree prune >/dev/null 2>&1
+  git -C "$CURRENT_CHECKOUT" worktree prune >/dev/null 2>&1
   TMP=""
 }
 trap cleanup EXIT
-trap 'cleanup; exit 143' TERM INT HUP
+trap 'cleanup; exit 143' TERM
+trap 'cleanup; exit 130' INT
+trap 'cleanup; exit 129' HUP
 
-for CO in "${CHECKOUTS[@]}"; do
+for CURRENT_CHECKOUT in "${CHECKOUTS[@]}"; do
+  CO="$CURRENT_CHECKOUT"
   # Best effort: offline, the last fetched base is still the best guess.
   git -C "$CO" fetch -q origin "$BASE" >/dev/null 2>&1 \
     || print -r -- "offline-probe: could not fetch origin/$BASE in $CO, using the last fetched one"
@@ -61,8 +83,19 @@ for CO in "${CHECKOUTS[@]}"; do
     tail -n 5 "$TMP/out"
     exit 1
   fi
-  ( cd "$TMP/wt" && zsh -c "$INSTALL" ) >"$TMP/out" 2>&1
-  rc=$?
+  ( cd "$TMP/wt" && exec zsh -c "$INSTALL" ) >"$TMP/out" 2>&1 &
+  INSTALL_PID=$!
+  started=$EPOCHREALTIME
+  while kill -0 "$INSTALL_PID" 2>/dev/null; do
+    if (( TIMEOUT > 0 && EPOCHREALTIME - started >= TIMEOUT )); then
+      stop_install
+      print -r -- "offline-probe: FAILED $CO at origin/$BASE — install still running after ${TIMEOUT}s, stopped"
+      exit 1
+    fi
+    sleep 0.2
+  done
+  wait "$INSTALL_PID"; rc=$?
+  INSTALL_PID=""
   if (( rc != 0 )); then
     print -r -- "offline-probe: FAILED $CO at origin/$BASE (exit $rc) — last lines of the install:"
     tail -n 15 "$TMP/out"
