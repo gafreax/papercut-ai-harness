@@ -250,7 +250,19 @@ Three settings use it:
 
 When the store is not enough the probe fails, prints the last lines of the
 install (which name what is missing), and everything behaves as before: the
-check is needed, the run waits for the login.
+check is needed, the run waits for the login. A "not needed" holds for the
+whole wait, so renewing another expired login is enough to start the run.
+The two answers can still differ: the base branch may move between the
+preflight and the runner's probe. When the runner then needs the login after
+all, it runs the preflight's wait again with `unless` off, and logs in once
+the human has renewed it, instead of aborting.
+
+The probe runs the base branch's install, scripts included, outside the
+sandbox and on commits nobody may have looked at yet, as the owner's own
+`pnpm install` after a pull would. The runner hands it none of its
+publishing credentials (the GitHub token and the credential helper it sets
+up). Adding `--ignore-scripts` to `offline_install` narrows this further, if
+the repository's checks do not need the install scripts.
 
 "Not enough" happens more often than "a new private package". A package
 manager may check the lockfile against the registry before installing, even

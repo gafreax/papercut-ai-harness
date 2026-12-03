@@ -75,9 +75,11 @@ trap 'cleanup; exit 129' HUP
 for CURRENT_CHECKOUT in "${CHECKOUTS[@]}"; do
   CO="$CURRENT_CHECKOUT"
   # Best effort: offline, the last fetched base is still the best guess.
-  git -C "$CO" fetch -q origin "$BASE" >/dev/null 2>&1 \
-    || print -r -- "offline-probe: could not fetch origin/$BASE in $CO, using the last fetched one"
   TMP="$(mktemp -d)"
+  if ! git -C "$CO" fetch -q origin "$BASE" >"$TMP/fetch" 2>&1; then
+    print -r -- "offline-probe: could not fetch origin/$BASE in $CO, using the last fetched one — git said:"
+    tail -n 3 "$TMP/fetch"
+  fi
   if ! git -C "$CO" worktree add -q --detach "$TMP/wt" "origin/$BASE" >"$TMP/out" 2>&1; then
     print -r -- "offline-probe: FAILED $CO — cannot check out origin/$BASE:"
     tail -n 5 "$TMP/out"
@@ -89,7 +91,8 @@ for CURRENT_CHECKOUT in "${CHECKOUTS[@]}"; do
   while kill -0 "$INSTALL_PID" 2>/dev/null; do
     if (( TIMEOUT > 0 && EPOCHREALTIME - started >= TIMEOUT )); then
       stop_install
-      print -r -- "offline-probe: FAILED $CO at origin/$BASE — install still running after ${TIMEOUT}s, stopped"
+      print -r -- "offline-probe: FAILED $CO at origin/$BASE — install still running after ${TIMEOUT}s, stopped; last lines:"
+      tail -n 15 "$TMP/out"
       exit 1
     fi
     sleep 0.2

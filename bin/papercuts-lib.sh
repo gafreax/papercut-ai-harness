@@ -25,7 +25,12 @@ registry_login_skippable() { # <config> <install command> <checkout> <harness di
   fi
   base="$(jq -r '.project.base_branch // "main"' "$config")"
   timeout="$(jq -r '.preflight.unless_timeout_seconds // 300' "$config")"
-  out="$(zsh "$harness/bin/offline-probe.sh" --install "$install" --base "$base" \
+  # The probe runs the base branch's install scripts outside the sandbox, on
+  # commits nobody has looked at yet: it gets none of the run's publishing
+  # credentials. The fetch uses the user's own git credentials, as a pull
+  # would.
+  out="$(env -u GH_TOKEN -u GITHUB_TOKEN -u GIT_CONFIG_COUNT -u GIT_CONFIG_KEY_0 -u GIT_CONFIG_VALUE_0 \
+           zsh "$harness/bin/offline-probe.sh" --install "$install" --base "$base" \
            --timeout "$timeout" "$checkout" 2>&1)"
   rc=$?
   print -r -- "$out" | while IFS= read -r line; do log "  $line"; done

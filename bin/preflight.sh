@@ -87,8 +87,13 @@ CHECK_TIMEOUT="$(cfg '.preflight.check_timeout_seconds')"; : "${CHECK_TIMEOUT:=6
 # its own, longer deadline.
 UNLESS_TIMEOUT="$(cfg '.preflight.unless_timeout_seconds')"; : "${UNLESS_TIMEOUT:=300}"
 # Evaluated before the wait only: the store does not change while the run
-# waits for a human, and each try can take a minute.
+# waits for a human, and each try can take a minute. A verdict of "not
+# needed" holds for the whole wait. PAPERCUTS_PREFLIGHT_IGNORE_UNLESS=1 turns
+# `unless` off: the runner sets it when the login turned out to be needed
+# after all, so the run waits for it instead of aborting.
 EVAL_UNLESS=1
+[[ "${PAPERCUTS_PREFLIGHT_IGNORE_UNLESS:-}" == 1 ]] && EVAL_UNLESS=0
+typeset -A NOT_NEEDED
 export PAPERCUTS_HARNESS_DIR="$HARNESS_DIR"
 
 # Runs one test with a deadline: a command that hangs on a dead network must
@@ -106,12 +111,20 @@ run_test() {
 
 # A check about to fail is not needed when its `unless` exits 0.
 not_needed() { # <name> <unless command>
+  (( ${+NOT_NEEDED[$1]} )) && return 0
   [[ -n "$2" ]] && (( EVAL_UNLESS )) || return 1
-  if run_test "$2" "$UNLESS_TIMEOUT"; then
+  local rc
+  run_test "$2" "$UNLESS_TIMEOUT"; rc=$?
+  if (( rc == 0 )); then
     log "not needed: $1 (its unless passed)"
+    NOT_NEEDED[$1]=1
     return 0
   fi
-  log "needed: $1 (its unless failed)"
+  if (( rc == 124 )); then
+    log "needed: $1 (its unless did not finish within ${UNLESS_TIMEOUT}s)"
+  else
+    log "needed: $1 (its unless failed, exit $rc)"
+  fi
   return 1
 }
 

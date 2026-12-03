@@ -386,7 +386,16 @@ if [[ -n "$REGISTRY_LOGIN" ]] \
 fi
 if [[ -n "$REGISTRY_LOGIN" ]]; then
   registry_login() { ( cd "$CHECKOUT" && eval "$REGISTRY_LOGIN" ) >>"$LOG" 2>&1; }
-  registry_login || abort "registry login failed — are the cloud credentials still valid? (verify.registry_login)"
+  # The preflight may have let the run through because the login was not
+  # needed then, and the base branch moved since (a lockfile change is
+  # enough, see docs/HOW-IT-WORKS.md). The run then waits for the login as it
+  # did before `unless` existed, instead of aborting.
+  if ! registry_login; then
+    log "registry login failed — waiting for the credentials as the preflight would"
+    PAPERCUTS_PREFLIGHT_IGNORE_UNLESS=1 zsh "$HARNESS_DIR/bin/preflight.sh" --wait --config "$CONFIG" --log "$LOG" \
+      && registry_login \
+      || abort "registry login failed — are the cloud credentials still valid? (verify.registry_login)"
+  fi
   refresh_minutes="$(cfg '.verify.registry_login_refresh_minutes')"
   refresh_minutes="${refresh_minutes:-45}"
   ( while sleep $(( refresh_minutes * 60 )); do

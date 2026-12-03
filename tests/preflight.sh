@@ -42,7 +42,7 @@ age_file() { # <hours> <file>: create the file as if written <hours> ago
 }
 
 lines() { [[ -e "$1" ]] && wc -l <"$1" | tr -d ' ' || print 0; }
-hits() { [[ -e "$2" ]] && grep -c -- "$1" "$2" || print 0; }
+hits() { [[ -e "$2" ]] && { grep -c -- "$1" "$2" || true; } || print 0; }
 
 suite() { # <preflight script>
   local script="$1" sb rc
@@ -137,6 +137,24 @@ suite() { # <preflight script>
   check "unless during a wait: runs once, then the login ends the wait" "0 1" "$rc $(lines $sb/unless-runs)"
   rm -rf "$sb"
 
+  # Two expired logins, one of them not needed. The human renews the other
+  # one during the wait: the run starts, and nobody is asked for the login
+  # that was not needed.
+  sb="$(mktemp -d)"; make_config "$sb" '{unless: "true"}'
+  jq --arg sb "$sb" '.preflight.checks += [{name: "Other login", test: ("test -e " + $sb + "/other"), fix: "touch other"}]' \
+    "$sb/config.json" >"$sb/c2" && mv "$sb/c2" "$sb/config.json"
+  ( sleep 4; touch "$sb/other" ) &
+  zsh "$script" --wait --config "$sb/config.json" --log "$sb/log"; rc=$?
+  wait
+  check "not needed stays not needed during the wait" "0 0" "$rc $(hits 'touch valid' $sb/notified)"
+  rm -rf "$sb"
+
+  # The runner found the login needed after all: unless is off, the run waits.
+  sb="$(mktemp -d)"; make_config "$sb" '{unless: "true"}'
+  PAPERCUTS_PREFLIGHT_IGNORE_UNLESS=1 zsh "$script" --warn --config "$sb/config.json" --log "$sb/log"; rc=$?
+  check "unless turned off by the runner: the login is needed" 1 $rc
+  rm -rf "$sb"
+
   # The unless has its own deadline, not the check's.
   sb="$(mktemp -d)"; make_config "$sb" '{unless: "sleep 3"}'
   jq '.preflight.unless_timeout_seconds = 1' "$sb/config.json" >"$sb/c2" && mv "$sb/c2" "$sb/config.json"
@@ -178,9 +196,11 @@ mutate "every check reports valid" 's/^      if run_test "\$test"; then ok=1; br
 # The 2026-11-25 failure, exactly: only the test is looked at, not the age.
 mutate "login age ignored" 's/^    if (( ok )) \&\& \[\[ -n "\$max_age" \]\]; then/    if false; then/' || caught=0
 mutate "unless ignored" 's/^  \[\[ -n "\$2" \]\] \&\& (( EVAL_UNLESS )) || return 1/  return 1/' || caught=0
+mutate "not needed forgotten during the wait" 's/^  (( \${+NOT_NEEDED\[\$1\]} )) \&\& return 0$/  :/' || caught=0
+mutate "runner cannot turn unless off" '/PAPERCUTS_PREFLIGHT_IGNORE_UNLESS:-/d' || caught=0
 mutate "unless rerun on every poll" 's/^EVAL_UNLESS=0$/EVAL_UNLESS=1/' || caught=0
-mutate "unless under the check's deadline" 's/^  if run_test "\$2" "\$UNLESS_TIMEOUT"; then/  if run_test "$2"; then/' || caught=0
-mutate "unless always passes" 's/^  if run_test "\$2" "\$UNLESS_TIMEOUT"; then/  if true; then/' || caught=0
+mutate "unless under the check's deadline" 's/^  run_test "\$2" "\$UNLESS_TIMEOUT"; rc=\$?/  run_test "$2"; rc=$?/' || caught=0
+mutate "unless always passes" 's/^  run_test "\$2" "\$UNLESS_TIMEOUT"; rc=\$?/  rc=0/' || caught=0
 
 print -r -- ""
 if (( real_fails == 0 && caught )); then

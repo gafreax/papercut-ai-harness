@@ -68,6 +68,7 @@ suite() { # <render script>
   check "offline install: chain allowed" 1 "$(allowed "$sb" "$off || $on")"
   check "offline install: offline half allowed" 1 "$(allowed "$sb" "$off")"
   check "offline install: online half allowed" 1 "$(allowed "$sb" "$on")"
+  check "offline install: the runner probes the same chain" "$off || $on" "$(cat "$sb/install-cmd" 2>/dev/null)"
   rm -rf "$sb"
 
   sb="$(render "$script" '.verify.offline_install = null')"
@@ -112,6 +113,7 @@ mutants_ok=1
 run_mutant "phase never substituted" "/^subst '{{REVIEW_PHASE}}'/d" || mutants_ok=0
 run_mutant "frontmatter not stripped from the prompt" "s/f==1 \&\& \/\^---\$\/ {f=2; next} f==2/1/" || mutants_ok=0
 run_mutant "offline install not in the prompt" "s/^  install_cmd=\"\$offline_install\${install_cmd:+ || \$install_cmd}\"/  :/" || mutants_ok=0
+run_mutant "chain not handed to the runner" '/install-cmd"$/d' || mutants_ok=0
 run_mutant "chain not allowed" "s/^          \[\$install_cmd, /          [/" || mutants_ok=0
 run_mutant "phase substituted last" "/^subst '{{REVIEW_PHASE}}'/d; s/^print -r -- \"\$template\" >/subst '{{REVIEW_PHASE}}' \"\$review_phase\"; &/" || mutants_ok=0
 

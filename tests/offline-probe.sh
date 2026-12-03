@@ -73,6 +73,14 @@ suite() { # <probe script>
     "$([[ -e $sb/finished ]] && print yes || print no) $(pgrep -f 'sleep 4' | wc -l | tr -d ' ')"
   check "install past the deadline: no temporary worktree left behind" 1 "$(worktrees $sb/a)"
 
+  # Killed from outside, as the preflight does at the unless deadline.
+  zsh "$script" --install "sh -c 'sleep 5 & sleep 5'" "$sb/a" >"$sb/out" 2>&1 &
+  local pid=$!
+  sleep 1.5; kill $pid; wait $pid; rc=$?
+  sleep 0.5
+  check "killed: exits 143, nothing left running, no worktree left behind" "143 0 1" \
+    "$rc $(pgrep -f 'sleep 5' | wc -l | tr -d ' ') $(worktrees $sb/a)"
+
   zsh "$script" "$sb/a" >/dev/null 2>&1; rc=$?
   check "no install command: usage error" 2 $rc
   rm -rf "$sb"
@@ -95,7 +103,8 @@ mutate() { # <label> <sed expression>
 }
 
 caught=1
-mutate "never fetches" 's/^  git -C "\$CO" fetch -q origin "\$BASE"/  true/' || caught=0
+mutate "never fetches" 's/^  if ! git -C "\$CO" fetch -q origin "\$BASE" >"\$TMP\/fetch" 2>&1; then/  if false; then/' || caught=0
+mutate "nothing cleaned up when killed" "/^trap 'cleanup; exit 143' TERM\$/d" || caught=0
 mutate "deadline ignored" 's/^    if (( TIMEOUT > 0 \&\& EPOCHREALTIME - started >= TIMEOUT )); then/    if false; then/' || caught=0
 mutate "installs in the checkout" 's/^  ( cd "\$TMP\/wt" \&\& /  ( cd "$CO" \&\& /' || caught=0
 
