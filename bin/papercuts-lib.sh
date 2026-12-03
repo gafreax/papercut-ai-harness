@@ -43,6 +43,22 @@ registry_login_skippable() { # <config> <install command> <checkout> <harness di
 }
 
 # --------------------------------------------------------------------------
+# The login is needed after all: hold the run to the preflight again
+# --------------------------------------------------------------------------
+# The preflight may have let the run through because a check's `unless` said
+# the login was not needed, and the base branch moved before the runner's own
+# probe (a lockfile change is enough, see docs/HOW-IT-WORKS.md). The login
+# then has to meet the preflight's rules after all, the age rule included:
+# the preflight runs again with `unless` off and waits for the human as it
+# did before `unless` existed. Without any `unless` in the config the first
+# preflight already held the run to them, so nothing runs.
+registry_login_preflight() { # <config> <log file> <harness dir>
+  jq -e '[.preflight.checks // [] | .[] | .unless // empty] | length > 0' "$1" >/dev/null || return 0
+  log "registry login needed: checking the credentials again without unless"
+  PAPERCUTS_PREFLIGHT_IGNORE_UNLESS=1 zsh "$3/bin/preflight.sh" --wait --config "$1" --log "$2"
+}
+
+# --------------------------------------------------------------------------
 # Is a branch still waiting to be published?
 # --------------------------------------------------------------------------
 # Prints one of:

@@ -254,8 +254,9 @@ check is needed, the run waits for the login. A "not needed" holds for the
 whole wait, so renewing another expired login is enough to start the run.
 The two answers can still differ: the base branch may move between the
 preflight and the runner's probe. When the runner then needs the login after
-all, it runs the preflight's wait again with `unless` off, and logs in once
-the human has renewed it, instead of aborting.
+all, it runs the preflight again with `unless` off (`registry_login_preflight`
+in bin/papercuts-lib.sh): the login meets the preflight's rules, its age
+included, and the run waits for the human instead of aborting.
 
 The probe runs the base branch's install, scripts included, outside the
 sandbox and on commits nobody may have looked at yet, as the owner's own
