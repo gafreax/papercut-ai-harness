@@ -1,8 +1,62 @@
 #!/bin/zsh
-# papercuts-lib.sh — decisions the runner makes about the world after a run,
-# kept out of papercuts-daily.sh so they can be called and checked on their
-# own. Sourced, not executed. Every function expects the caller to define
-# `log` (the runner's goes to the day's log file).
+# papercuts-lib.sh — decisions the runner makes about the world, before and
+# after a run, kept out of papercuts-daily.sh so they can be called and
+# checked on their own. Sourced, not executed. Every function expects the
+# caller to define `log` (the runner's goes to the day's log file).
+
+# --------------------------------------------------------------------------
+# Can this run do without the registry login?
+# --------------------------------------------------------------------------
+# Returns 0 only when it surely can: any other status, an error included,
+# means log in, so a bug here costs a login and never a run. The login is only needed to
+# download packages the local store does not have; from 2026-11-28 to 11-30
+# the run waited every day for a login it did not need. With
+# verify.registry_login_unless_offline, the base branch is installed in a
+# throwaway worktree (bin/offline-probe.sh) with the workers' own install
+# command, under the preflight's `unless` deadline. Anything unexpected —
+# the flag off, no offline install configured, the probe failing — means the
+# login is needed, as before.
+registry_login_skippable() { # <config> <install command> <checkout> <harness dir>
+  local config="$1" install="$2" checkout="$3" harness="$4" base timeout out rc
+  [[ "$(jq -r '.verify.registry_login_unless_offline // false' "$config")" == "true" ]] || return 1
+  if [[ -z "$(jq -r '.verify.offline_install // empty' "$config")" || -z "$install" ]]; then
+    log "WARN: verify.registry_login_unless_offline needs verify.offline_install — logging in"
+    return 1
+  fi
+  base="$(jq -r '.project.base_branch // "main"' "$config")"
+  timeout="$(jq -r '.preflight.unless_timeout_seconds // 300' "$config")"
+  # The probe runs the base branch's install scripts outside the sandbox, on
+  # commits nobody has looked at yet: it gets none of the run's publishing
+  # credentials. The fetch uses the user's own git credentials, as a pull
+  # would.
+  out="$(env -u GH_TOKEN -u GITHUB_TOKEN -u GIT_CONFIG_COUNT -u GIT_CONFIG_KEY_0 -u GIT_CONFIG_VALUE_0 \
+           zsh "$harness/bin/offline-probe.sh" --install "$install" --base "$base" \
+           --timeout "$timeout" "$checkout" 2>&1)"
+  rc=$?
+  print -r -- "$out" | while IFS= read -r line; do log "  $line"; done
+  if (( rc == 0 )); then
+    log "registry login not needed: the base branch installs without it"
+    return 0
+  fi
+  log "registry login needed: the base branch does not install without it"
+  return 1
+}
+
+# --------------------------------------------------------------------------
+# The login is needed after all: hold the run to the preflight again
+# --------------------------------------------------------------------------
+# The preflight may have let the run through because a check's `unless` said
+# the login was not needed, and the base branch moved before the runner's own
+# probe (a lockfile change is enough, see docs/HOW-IT-WORKS.md). The login
+# then has to meet the preflight's rules after all, the age rule included:
+# the preflight runs again with `unless` off and waits for the human as it
+# did before `unless` existed. Without any `unless` in the config the first
+# preflight already held the run to them, so nothing runs.
+registry_login_preflight() { # <config> <log file> <harness dir>
+  jq -e '[.preflight.checks // [] | .[] | .unless // empty] | length > 0' "$1" >/dev/null || return 0
+  log "registry login needed: checking the credentials again without unless"
+  PAPERCUTS_PREFLIGHT_IGNORE_UNLESS=1 zsh "$3/bin/preflight.sh" --wait --config "$1" --log "$2"
+}
 
 # --------------------------------------------------------------------------
 # Is a branch still waiting to be published?

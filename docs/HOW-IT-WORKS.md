@@ -216,6 +216,67 @@ often not up yet, and a token refresh that cannot reach the provider looks
 exactly like an expired one. `tests/preflight.sh` covers both modes, with a
 mutation check.
 
+### A login that is not needed every day
+
+The login that kept expiring was needed for one thing only: downloading
+private packages. A run never changes dependencies, so its worktrees need
+only what the base branch's lockfile already lists, and the machine's package
+store usually holds all of that from the owner's own work. On those days
+nobody has to log in, and before this the run still waited for the login,
+three days in a row (2026-11-28 to 11-30).
+
+`bin/offline-probe.sh` answers "does the base branch install without the
+registry?": for each checkout it fetches the base branch, installs it in a
+throwaway worktree with the command it is given, and removes the worktree.
+Three settings use it:
+
+- `verify.offline_install` (an install that never contacts the registry, such
+  as `pnpm install --offline`): workers run `<offline_install> || <install>`,
+  so they go to the registry only for what the store lacks. The run's
+  permissions allow the chain and each half.
+- A preflight check's `unless`: a command that runs only when the check is
+  about to fail, once, before any wait, under its own deadline
+  (`preflight.unless_timeout_seconds`). If it exits 0 the check passes as
+  "not needed". Point it at the probe, with the workers' install chain, and
+  an expired registry login no longer stops the run while the store is
+  enough. The check-only job runs with launchd's PATH, without the runner's
+  version-manager shims, so the command should call the package manager
+  through the version manager.
+- `verify.registry_login_unless_offline`: the runner probes the checkout with
+  the workers' install command (render.sh writes it to the run directory) and
+  skips `registry_login` and its refresher when that works. Anything less
+  than a clean pass, an error included, means log in
+  (`registry_login_skippable` in bin/papercuts-lib.sh).
+
+When the store is not enough the probe fails, prints the last lines of the
+install (which name what is missing), and everything behaves as before: the
+check is needed, the run waits for the login. A "not needed" holds for the
+whole wait, so renewing another expired login is enough to start the run.
+The two answers can still differ: the base branch may move between the
+preflight and the runner's probe. When the runner then needs the login after
+all, it runs the preflight again with `unless` off (`registry_login_preflight`
+in bin/papercuts-lib.sh): the login meets the preflight's rules, its age
+included, and the run waits for the human instead of aborting.
+
+The probe runs the base branch's install, scripts included, outside the
+sandbox and on commits nobody may have looked at yet, as the owner's own
+`pnpm install` after a pull would. The runner hands it none of its
+publishing credentials (the GitHub token and the credential helper it sets
+up). Adding `--ignore-scripts` to `offline_install` narrows this further, if
+the repository's checks do not need the install scripts.
+
+"Not enough" happens more often than "a new private package". A package
+manager may check the lockfile against the registry before installing, even
+offline: pnpm does when `minimumReleaseAge` is set, to read each package's
+publish date. It remembers the result per lockfile content, so the first
+install after **any** lockfile change on the base branch needs the registry,
+private packages included, even when the change only bumped a public one. An
+online install of the new lockfile on the same machine, during the day while
+the login is valid, settles it for the next run. `tests/offline-probe.sh`
+(the probe, its deadline included), `tests/registry-login.sh` (the runner's
+decision) and `tests/preflight.sh` (`unless`) cover this with stub
+repositories and mutants.
+
 ## Rehearsal mode
 
 `--dry` runs everything for real except publishing. It is enforced by
