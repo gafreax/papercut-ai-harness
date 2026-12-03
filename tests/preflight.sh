@@ -10,8 +10,8 @@
 #
 # Usage: tests/preflight.sh
 # It runs the suite against bin/preflight.sh (must pass), then against a copy
-# whose check always reports valid (must fail) — the mutation check that shows
-# the tests cover the check and not just the exit path.
+# per mutated behaviour (must fail) — the mutation check that shows the tests
+# cover the check and not just the exit path.
 
 set -uo pipefail
 HERE="${0:A:h}"
@@ -47,6 +47,8 @@ hits() { [[ -e "$2" ]] && grep -c -- "$1" "$2" || print 0; }
 suite() { # <preflight script>
   local script="$1" sb rc
   export PAPERCUTS_PREFLIGHT_RETRY_DELAY=0 PAPERCUTS_PREFLIGHT_POLL_SECONDS=1
+  # The config says one minute; the wait itself is the same code either way.
+  export PAPERCUTS_PREFLIGHT_WAIT_SECONDS=6
 
   sb="$(mktemp -d)"; make_config "$sb"; touch "$sb/valid"
   zsh "$script" --warn --config "$sb/config.json" --log "$sb/log"; rc=$?
@@ -104,6 +106,34 @@ suite() { # <preflight script>
   check "old login renewed during the wait: --wait exits 0" 0 $rc
   rm -rf "$sb"
 
+  # The registry login is needed only to download packages the local store
+  # lacks. From 2026-11-28 to 11-30 the run waited every day for a login it
+  # did not need: `unless` says when a failing check does not matter.
+  sb="$(mktemp -d)"; make_config "$sb" '{unless: ("touch " + $sb + "/unless-ran")}'
+  zsh "$script" --warn --config "$sb/config.json" --log "$sb/log"; rc=$?
+  check "expired login not needed: --warn exits 0" 0 $rc
+  check "expired login not needed: no notification" 0 "$(lines $sb/notified)"
+  check "expired login not needed: log says so" 1 "$(hits 'not needed: Test login' $sb/log)"
+  rm -rf "$sb"
+
+  sb="$(mktemp -d)"; make_config "$sb" '{unless: "false"}'
+  zsh "$script" --warn --config "$sb/config.json" --log "$sb/log"; rc=$?
+  check "expired login, unless fails: --warn exits 1" 1 $rc
+  check "expired login, unless fails: notification names the fix" 1 "$(hits 'touch valid' $sb/notified)"
+  rm -rf "$sb"
+
+  sb="$(mktemp -d)"; make_config "$sb" '{issued_file: ($sb + "/valid"), max_age_hours: 22, unless: "true"}'
+  age_file 23 "$sb/valid"
+  zsh "$script" --warn --config "$sb/config.json" --log "$sb/log"; rc=$?
+  check "old login not needed: --warn exits 0" "0 0" "$rc $(lines $sb/notified)"
+  rm -rf "$sb"
+
+  # A valid login never pays for the unless (it can take a minute).
+  sb="$(mktemp -d)"; make_config "$sb" '{unless: ("touch " + $sb + "/unless-ran")}'; touch "$sb/valid"
+  zsh "$script" --warn --config "$sb/config.json" --log "$sb/log"; rc=$?
+  check "valid login: unless not run" "0 no" "$rc $([[ -e $sb/unless-ran ]] && print yes || print no)"
+  rm -rf "$sb"
+
   # No checks configured: nothing to do, nothing said.
   sb="$(mktemp -d)"; print -r -- '{"notify":{"enabled":true,"command":"touch '"$sb"'/notified"}}' >"$sb/config.json"
   zsh "$script" --wait --config "$sb/config.json" --log "$sb/log"; rc=$?
@@ -115,31 +145,29 @@ print -r -- "bin/preflight.sh:"
 suite "$REAL"
 real_fails=$fails
 
-mutant="$(mktemp -d)/preflight.sh"
-sed 's/^      if run_test "\$test"; then ok=1; break; fi/      ok=1; break/' "$REAL" >"$mutant"
-cmp -s "$REAL" "$mutant" && { print -r -- "mutation did not apply"; exit 2; }
-fails=0
-print -r -- "mutant (every check reports valid) — expected to fail:"
-suite "$mutant" >/dev/null
-mutant_fails=$fails
-rm -rf "${mutant:h}"
+mutate() { # <label> <sed expression>
+  local mutant="$(mktemp -d)/preflight.sh"
+  sed "$2" "$REAL" >"$mutant"
+  cmp -s "$REAL" "$mutant" && { print -r -- "mutation did not apply ($1)"; exit 2; }
+  fails=0
+  print -r -- "mutant ($1) — expected to fail:"
+  suite "$mutant" >/dev/null
+  rm -rf "${mutant:h}"
+  print -r -- "  $fails failure(s)"
+  (( fails > 0 ))
+}
 
-# Second mutant: the age is never looked at, only the test. The 2026-11-25
-# failure, exactly.
-mutant="$(mktemp -d)/preflight.sh"
-sed 's/^    if (( ok )) \&\& \[\[ -n "\$max_age" \]\]; then/    if false; then/' "$REAL" >"$mutant"
-cmp -s "$REAL" "$mutant" && { print -r -- "mutation did not apply (age check)"; exit 2; }
-fails=0
-print -r -- "mutant (login age ignored) — expected to fail:"
-suite "$mutant" >/dev/null
-age_mutant_fails=$fails
-rm -rf "${mutant:h}"
-(( mutant_fails = age_mutant_fails > 0 ? mutant_fails : 0 ))
+caught=1
+mutate "every check reports valid" 's/^      if run_test "\$test"; then ok=1; break; fi/      ok=1; break/' || caught=0
+# The 2026-11-25 failure, exactly: only the test is looked at, not the age.
+mutate "login age ignored" 's/^    if (( ok )) \&\& \[\[ -n "\$max_age" \]\]; then/    if false; then/' || caught=0
+mutate "unless ignored" 's/^  \[\[ -n "\$2" \]\] \&\& (( EVAL_UNLESS )) || return 1/  return 1/' || caught=0
+mutate "unless always passes" 's/^  if run_test "\$2" "\$UNLESS_TIMEOUT"; then/  if true; then/' || caught=0
 
 print -r -- ""
-if (( real_fails == 0 && mutant_fails > 0 )); then
-  print -r -- "PASS: suite green on the real script, every mutant caught (age mutant: $age_mutant_fails failure(s))"
+if (( real_fails == 0 && caught )); then
+  print -r -- "PASS: suite green on the real script, every mutant caught"
   exit 0
 fi
-print -r -- "FAIL: real=$real_fails failure(s), mutant=$mutant_fails failure(s)"
+print -r -- "FAIL: real=$real_fails failure(s), mutants caught=$caught"
 exit 1

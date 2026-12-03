@@ -1,12 +1,12 @@
 #!/bin/zsh
 # Proves the review gate is rendered into the orchestrator prompt only when the
 # config asks for it, with every placeholder inside it filled, and that the
-# skill it names is pre-approved (a headless run cannot answer a prompt).
+# skill it names is pre-approved (a headless run cannot answer a prompt). Also
+# that an offline-first install reaches the worker and is allowed by name.
 #
 # Usage: tests/render-review.sh
 # It runs the suite against bin/render.sh (must pass), then against two copies
-# that break it (each must fail): one never substitutes the phase, one
-# substitutes it last, after the placeholders it carries were already filled.
+# that break it (each must fail), listed at the bottom.
 
 set -uo pipefail
 HERE="${0:A:h}"
@@ -28,6 +28,7 @@ render() { # <render script> <jq filter> -> run dir on stdout
 }
 
 leftovers() { grep -o '{{[A-Z_]*}}' "$1/prompt.md" | sort -u | tr '\n' ' ' | sed 's/ $//'; }
+allowed() { jq -r --arg c "$2" '.permissions.allow | map(select(. == "Bash(" + $c + ":*)")) | length' "$1/sandbox-settings.json"; }
 skills() { jq -r '.permissions.allow | map(select(startswith("Skill("))) | join(",")' "$1/sandbox-settings.json"; }
 
 suite() { # <render script>
@@ -58,6 +59,20 @@ suite() { # <render script>
   check "agents_dir: tools parsed" "Read,Grep" "$(jq -r '.sre.tools | join(",")' "$sb/agents.json" 2>/dev/null)"
   check "agents_dir: prompt is the body" "You are an SRE." "$(jq -r '.sre.prompt | gsub("^\\n+"; "")' "$sb/agents.json" 2>/dev/null)"
   rm -rf "$sb" "$adir"
+
+  # Offline-first install: the worker gets one chain, offline then online,
+  # and the run allows the chain and each half by name.
+  local off='HUSKY=0 pnpm install --frozen-lockfile --offline' on='HUSKY=0 pnpm install --frozen-lockfile'
+  sb="$(render "$script" ".verify.offline_install = \"$off\"")"
+  check "offline install: worker runs offline first" 1 "$(grep -cF "run \`$off || $on\` there" "$sb/prompt.md")"
+  check "offline install: chain allowed" 1 "$(allowed "$sb" "$off || $on")"
+  check "offline install: offline half allowed" 1 "$(allowed "$sb" "$off")"
+  check "offline install: online half allowed" 1 "$(allowed "$sb" "$on")"
+  rm -rf "$sb"
+
+  sb="$(render "$script" '.verify.offline_install = null')"
+  check "no offline install: plain install" 1 "$(grep -cF "run \`$on\` there" "$sb/prompt.md")"
+  rm -rf "$sb"
 
   sb="$(render "$script" '.review = {skill: "code-review", advisors: []}')"
   check "no advisors: says so" 1 "$(grep -c 'No advisory agents are configured' "$sb/prompt.md")"
@@ -96,6 +111,8 @@ print -r -- "mutants — each expected to fail:"
 mutants_ok=1
 run_mutant "phase never substituted" "/^subst '{{REVIEW_PHASE}}'/d" || mutants_ok=0
 run_mutant "frontmatter not stripped from the prompt" "s/f==1 \&\& \/\^---\$\/ {f=2; next} f==2/1/" || mutants_ok=0
+run_mutant "offline install not in the prompt" "s/^  install_cmd=\"\$offline_install\${install_cmd:+ || \$install_cmd}\"/  :/" || mutants_ok=0
+run_mutant "chain not allowed" "s/^          \[\$install_cmd, /          [/" || mutants_ok=0
 run_mutant "phase substituted last" "/^subst '{{REVIEW_PHASE}}'/d; s/^print -r -- \"\$template\" >/subst '{{REVIEW_PHASE}}' \"\$review_phase\"; &/" || mutants_ok=0
 
 print -r -- ""

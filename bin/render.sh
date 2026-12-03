@@ -52,6 +52,17 @@ else
   create any."
 fi
 
+# With verify.offline_install the worker installs from the local package
+# store first and goes to the registry only for what the store lacks: a
+# private registry behind a login that has expired is then not needed (see
+# bin/offline-probe.sh). One command, so the prompt can keep saying "as
+# written", and the same text the run's permissions allow.
+install_cmd="$(cfg '.verify.install')"
+offline_install="$(cfg '.verify.offline_install')"
+if [[ -n "$offline_install" ]]; then
+  install_cmd="$offline_install${install_cmd:+ || $install_cmd}"
+fi
+
 hook_probe="$(cfg '.verify.hook_probe')"
 hook_install="$(cfg '.verify.hook_install')"
 if [[ -n "$hook_probe" ]]; then
@@ -195,7 +206,7 @@ subst '{{WORKER_MODEL}}'     "$(cfg '.run.worker_model')"
 subst '{{GITHUB_USER}}'      "$(cfg '.tracker.owner.github_user')"
 subst '{{IN_PROGRESS}}'      "$(cfg '.tracker.statuses.in_progress // .tracker.in_progress_status')"
 subst '{{IN_REVIEW}}'        "$(cfg '.tracker.statuses.in_review')"
-subst '{{INSTALL_CMD}}'      "$(cfg '.verify.install')"
+subst '{{INSTALL_CMD}}'      "$install_cmd"
 subst '{{HOOK_INSTALL}}'     "$(cfg '.verify.hook_install')"
 subst '{{HOOK_PROBE}}'       "$(cfg '.verify.hook_probe')"
 subst '{{ENV_SYNC}}'         "$env_sync"
@@ -220,6 +231,7 @@ print -r -- "$template" >"$RUN_DIR/prompt.md"
 home="$HOME"
 jq -n \
   --arg home "$home" \
+  --arg install_cmd "$install_cmd" \
   --argjson cfg "$(cat "$CONFIG")" '
   def expand: if startswith("~") then ($home + .[1:]) else . end;
 
@@ -244,7 +256,10 @@ jq -n \
         # assignments. The sandbox still confines what they can write and
         # reach.
         allow: ((
-          [$cfg.verify.install, $cfg.verify.hook_install, $cfg.verify.hook_probe]
+          # The install the prompt hands out, and each half of it when it is
+          # an offline-first chain.
+          [$install_cmd, $cfg.verify.install, $cfg.verify.offline_install,
+           $cfg.verify.hook_install, $cfg.verify.hook_probe]
           + ($cfg.verify.checks // [])
           + ($cfg.verify.push_checks // [])
           # Command prefixes a worker needs in forms no check spells out, such
