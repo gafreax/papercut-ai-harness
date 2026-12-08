@@ -12,6 +12,8 @@
       },
       "verify": {
         "install": "HUSKY=0 pnpm install --frozen-lockfile",
+        "offline_install": "HUSKY=0 pnpm install --frozen-lockfile --offline",
+        "$offline_install": "`verify` replaces the base's whole, so offline_install, registry_login and registry_login_unless_offline must be repeated here for each project that needs them.",
         "hook_install": "pnpm prepare",
         "hook_probe": "test -x \"$(git config core.hooksPath)/pre-commit\"",
         "hooks_path": "{checkout}/.husky/_",

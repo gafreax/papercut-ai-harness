@@ -226,6 +226,13 @@ instead of storing it:
   does an offline install fail. Then the item waits, and the report asks for
   the login once, naming the package. This happens when dependencies change,
   not every day.
+- Correction (2026-12-03, found while implementing it): with
+  `minimumReleaseAge` set, pnpm checks the lockfile against the registry's
+  publish dates even with `--offline`, and caches the result per lockfile
+  content. So the first install after *any* lockfile change on the base
+  branch needs the registry, private packages included. The store-warming
+  step above has to cover that check too (an online install of the base
+  branch's lockfile, not only `pnpm fetch`, which is still to be verified).
 
 To verify in step 1 of the rollout: that the pre-push hook and the repository
 checks also run without registry access once the store is warm.

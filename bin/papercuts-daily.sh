@@ -378,8 +378,16 @@ fi
 # failed login aborts: an install that 401s inside a worktree would otherwise
 # surface only as one more failed item.
 REGISTRY_LOGIN="$(cfg '.verify.registry_login')"
+# Not needed on days the base branch installs from the local package store
+# (see registry_login_skippable in bin/papercuts-lib.sh).
+if [[ -n "$REGISTRY_LOGIN" ]] \
+   && registry_login_skippable "$CONFIG" "$(<"$RUN_DIR/install-cmd")" "$CHECKOUT" "$HARNESS_DIR"; then
+  REGISTRY_LOGIN=""
+fi
 if [[ -n "$REGISTRY_LOGIN" ]]; then
   registry_login() { ( cd "$CHECKOUT" && eval "$REGISTRY_LOGIN" ) >>"$LOG" 2>&1; }
+  registry_login_preflight "$CONFIG" "$LOG" "$HARNESS_DIR" \
+    || abort "credentials still expired after the preflight wait, which the registry login needs (see preflight in $LOG)"
   registry_login || abort "registry login failed — are the cloud credentials still valid? (verify.registry_login)"
   refresh_minutes="$(cfg '.verify.registry_login_refresh_minutes')"
   refresh_minutes="${refresh_minutes:-45}"
