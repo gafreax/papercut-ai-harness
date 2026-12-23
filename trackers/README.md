@@ -101,15 +101,39 @@ adapter creates each piece under the configured scope and links it back.
 posts the questions as one comment that mentions the owner and, when it is
 someone else, the reporter, then adds the first `exclude_labels` entry (the
 `hitl` label) so later runs skip the item until a human removes it. Mentions
-need the owner's account id: `tracker.owner.tracker_account_id` in Jira.
+need the owner's account id: `tracker.owner.tracker_account_id` in Jira. Linear
+needs no id: a mention is the member's profile URL, which the adapter looks up
+by `tracker.owner.tracker_email` in the team's member list.
 
 ## Status
 
 | Adapter | State |
 |---|---|
 | `jira.sh` | working — Jira via `thomctl` (PRD/sub-issue verbs) and `acli` (assign/transition) |
+| `linear.sh` | working — Linear via the `linear` CLI (schpet/linear-cli 4.x); tested against a stub, see below |
 | `trello.sh` | skeleton — verbs stubbed, mapping notes inside |
 | `github-issues.sh` | skeleton — verbs stubbed, mapping notes inside |
 
 The two skeletons exist to keep the seam honest: if the contract only ever had
 one implementation, it would quietly grow Jira-shaped assumptions.
+
+### Linear
+
+Set `tracker.kind` to `"linear"` and `tracker.scope.team` to the team key
+(`ABC`). The scope is that team plus `scope.label`, `scope.parent` (its
+sub-issues), or both. People are identified by email, so the owner is
+`tracker.owner.tracker_email`; `tracker_user` and `tracker_account_id` are not
+used. Status names are the team's workflow state names, verbatim (`linear team
+states <TEAM>` lists them; a double space in a name matters).
+
+- Eligible: an open state type (triage, backlog, unstarted, started — so
+  completed, canceled and duplicate are out), unassigned or the owner's, none
+  of `exclude_labels`. The dump assigns nothing: unlike `jira.sh`, it never
+  writes.
+- `create-slice` makes a sub-issue of `relates_to` (required) in the same team,
+  with `scope.label`; mode `hitl`, the default, also gets the first
+  `exclude_labels` entry. Its creation is confirmed by the new child appearing
+  under `relates_to`, since the CLI prints no key.
+- `ask` adds the label with `--add-label`, never `--label`, which replaces the
+  whole set.
+- `tests/linear-adapter.sh` covers the contract against a `linear` stub.

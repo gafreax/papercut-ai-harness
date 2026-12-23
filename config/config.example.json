@@ -15,11 +15,13 @@
   },
   "tracker": {
     "kind": "jira",
-    "$kinds": "jira | trello | github-issues (see trackers/README.md)",
+    "$kinds": "jira | linear | trello | github-issues (see trackers/README.md)",
     "scope": {
       "$comment": "What to mine. Either a parent issue/epic, or a label, or both.",
       "parent": "PROJ-100",
-      "label": null
+      "label": null,
+      "team": null,
+      "$team": "Linear only, required there: the team key (e.g. ABC). The scope is that team plus label and/or parent (its sub-issues)."
     },
     "owner": {
       "$comment": "Who the work is for. Used to filter eligible items and to assign.",
@@ -27,7 +29,8 @@
       "tracker_email": "your.name@example.com",
       "github_user": "your-github-handle",
       "tracker_account_id": "000000:00000000-0000-0000-0000-000000000000",
-      "$tracker_account_id": "Jira only, needed by the ask action to mention you. Your Atlassian account id (profile URL, or acli jira workitem view on an issue assigned to you)."
+      "$tracker_account_id": "Jira only, needed by the ask action to mention you. Your Atlassian account id (profile URL, or acli jira workitem view on an issue assigned to you).",
+      "$linear": "Linear identifies people by email: only tracker_email is used, to filter, to assign and to find your profile URL for mentions. You must be a member of scope.team."
     },
     "exclude_labels": [
       "hitl"
@@ -137,6 +140,9 @@
   "preflight": {
     "$comment": "Credentials only a human can renew (a cloud login under a session length policy expires daily). Each check's `test` exits 0 while the credential is valid; `fix` is what the notification tells the human to run. The runner checks them before any project starts: if one has expired it notifies and waits for the login, then starts by itself. install.sh also schedules a check-only job at login and at warn_at, so the login can happen before the run. An empty list turns all of this off.",
     "checks": [],
+    "$checks_example_linear": [
+      { "name": "Linear CLI login", "test": "linear --no-input auth whoami >/dev/null 2>&1", "fix": "linear auth login" }
+    ],
     "$checks_example": [
       { "name": "Cloud credentials", "test": "gcloud auth application-default print-access-token >/dev/null", "fix": "gcloud auth application-default login", "issued_file": "~/.config/gcloud/application_default_credentials.json", "max_age_hours": 22, "unless": "zsh \"$PAPERCUTS_HARNESS_DIR/bin/offline-probe.sh\" --install 'HUSKY=0 mise exec -- pnpm install --frozen-lockfile --offline || HUSKY=0 mise exec -- pnpm install --frozen-lockfile' ~/Workspace/my-app" }
     ],

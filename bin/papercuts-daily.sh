@@ -214,7 +214,11 @@ fi
 
 # The tracker CLI is required too, but only the adapter knows its name.
 required=(claude git gh jq)
-[[ "$TRACKER_KIND" == "jira" ]] && required+=(thomctl acli)
+case "$TRACKER_KIND" in
+  jira)   required+=(thomctl acli); tracker_auth_check="acli jira auth status" ;;
+  linear) required+=(linear);       tracker_auth_check="linear --no-input auth whoami" ;;
+  *)      tracker_auth_check="" ;;
+esac
 for bin in $required; do
   if ! command -v "$bin" >/dev/null 2>&1; then
     log "       PATH was: $PATH"
@@ -231,6 +235,8 @@ tracker_cwd="$(cfg '.tracker.cwd')"
 export PC_TRACKER_CWD="${tracker_cwd:+$(expand "$tracker_cwd")}"
 export PC_TRACKER_PARENT="$(cfg '.tracker.scope.parent')"
 export PC_TRACKER_LABEL="$(cfg '.tracker.scope.label')"
+# Linear scopes by team as well as by label or parent; other trackers ignore it.
+export PC_TRACKER_TEAM="$(cfg '.tracker.scope.team')"
 export PC_TRACKER_USER="$(cfg '.tracker.owner.tracker_user')"
 export PC_TRACKER_EMAIL="$(cfg '.tracker.owner.tracker_email')"
 # Needed only by `ask`: a mention is addressed by account id, not by name.
@@ -308,7 +314,7 @@ git ls-remote --heads origin 2>/dev/null | awk '{print $2}' | sort >"$RUN_DIR/re
 # which the sandbox blocks. So everything they need to READ is dumped here;
 # everything they want to WRITE goes through the broker at the bottom.
 if ! zsh "$TRACKER" dump "$RUN_DIR" >>"$LOG" 2>&1; then
-  abort "tracker dump failed — is the CLI still authenticated? ('acli jira auth status')"
+  abort "tracker dump failed — is the CLI still authenticated?${tracker_auth_check:+ ('$tracker_auth_check')}"
 fi
 
 # Before anything reads eligible.txt: it is both the agents' whole world and

@@ -151,8 +151,9 @@ The supported escape is `sandbox.enableWeakerNetworkIsolation`, which reopens
 egress stays confined to the allowlist.
 
 **The tracker — never handed down.** No env-var override exists for its OAuth
-token, and opening the keyring to the agents would defeat the point. So the
-tracker is brokered instead:
+token, and opening the keyring to the agents would defeat the point. (The Linear
+CLI does accept `LINEAR_API_KEY`; handing it down would still give the agents
+every write the broker exists to refuse.) So the tracker is brokered instead:
 
 - **before**: the adapter dumps candidates, full descriptions and comments, and
   computes `eligible.txt` — items unassigned or owned by the human, minus the
