@@ -262,6 +262,7 @@ run_suite() { # <linear.sh to test>
     print -r -- '{"action":"comment","key":"ABC-4","body_file":"'$run'/comments/ok.md"}'
     print -r -- '{"action":"comment","key":"","body_file":"'$run'/comments/ok.md"}'
     print -r -- '{"action":"comment","key":"@git","body_file":"'$run'/comments/ok.md"}'
+    print -r -- '{"action":"comment","key":"https://linear.app/acme/issue/ABC-4\nABC-1","body_file":"'$run'/comments/ok.md"}'
     print -r -- '{"action":"comment","key":"ABC-1","body_file":"'$sb'/outside.md"}'
     print -r -- '{"action":"comment","key":"ABC-1","body_file":"'$run'/../outside.md"}'
     print -r -- '{"action":"assign","key":"ABC-4"}'
@@ -282,7 +283,7 @@ run_suite() { # <linear.sh to test>
   } >"$q/bad.jsonl"
   replay
   check "nothing invalid reached the tracker" 0 "$(writes)"
-  check "every invalid line rejected" 20 "$(logged REJECT)"
+  check "every invalid line rejected" 21 "$(logged REJECT)"
   check "the PR checks ran for the well-formed URLs only" 2 "$(count '^gh ' "$sb/calls")"
   rm "$q/bad.jsonl"; : >"$run/jira-actions.log"
 

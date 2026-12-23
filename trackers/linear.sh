@@ -36,14 +36,14 @@ jlog() { print -r -- "[$(date +%H:%M:%S)] $*" | tee -a "$run_dir/jira-actions.lo
 # One issue as `issue view` returns it, without comments. Both verbs read
 # `updatedAt` from here: park_filter compares the dump's value with the
 # replay's as strings, so they must come from the same command, verbatim.
-item_json()    { lin issue view "$1" --json --no-comments 2>/dev/null; }
+item_json()    { lin issue view "$1" --json --no-comments --no-download --no-pager 2>/dev/null; }
 item_updated() { item_json "$1" | jq -r '.updatedAt // empty'; }
 
 # Every comment, resolved threads included, as [{author, created, body}] oldest
 # first. `issue view` drops resolved threads by default — exactly where an
 # answered question ends up — so read `comment list` and sort it here.
 item_comments() {
-  lin issue comment list "$1" --json 2>/dev/null | jq -c '
+  lin issue comment list "$1" --json --no-pager 2>/dev/null | jq -c '
     if type != "array" then error("not an array") else . end
     | sort_by(.createdAt)
     | map({author: (.user.displayName // .user.name // .externalUser.name // .botActor.name // "unknown"),
@@ -62,7 +62,7 @@ if [[ "$verb" == "dump" ]]; then
 
   # The CLI returns 50 issues unless told otherwise: without `--limit all`, a
   # busy label silently loses whatever sorts past the first page.
-  query=(issue query --team "$PC_TRACKER_TEAM" --json --limit all)
+  query=(issue query --team "$PC_TRACKER_TEAM" --json --limit all --no-pager)
   [[ -n "${PC_TRACKER_LABEL:-}" ]] && query+=(--label "$PC_TRACKER_LABEL")
   raw=$(lin $query) || { print -r -- "linear.sh: issue query failed" >&2; exit 1; }
   jq -e 'type == "array"' <<<"$raw" >/dev/null 2>&1 \
@@ -141,9 +141,11 @@ fi
 
 [[ -f "$run_dir/eligible.txt" ]] || { print -r -- "linear.sh: no eligible.txt in $run_dir" >&2; exit 1; }
 
-# Guards, one line each. Checked before any CLI call: the CLI resolves `@git`
-# and `@jj` as issue references, so a key must never reach it unvalidated.
-is_eligible() { [[ -n "$1" ]] && grep -qxF -- "$1" "$run_dir/eligible.txt"; }
+# Guards, one line each. Checked before any CLI call: the CLI also takes URLs,
+# `@git` and `@jj` as issue references, so a key must never reach it
+# unvalidated. Key-shaped first: grep reads a pattern with a newline in it as
+# several patterns, and "<any URL>\nABC-1" would match on its second line.
+is_eligible() { [[ "$1" =~ ^[A-Za-z][A-Za-z0-9]*-[0-9]+$ ]] && grep -qxF -- "$1" "$run_dir/eligible.txt"; }
 inside_run_dir() { [[ -f "$1" && "${1:A}" == "$run_dir"/* ]]; }
 status_allowed() { [[ -n "$1" && ( "$1" == "${PC_STATUS_IN_PROGRESS:-}" || "$1" == "${PC_STATUS_IN_REVIEW:-}" ) ]]; }
 # Anchored at both ends, digits only: `pull/42/../../x` would pass a glob, and
@@ -157,7 +159,9 @@ pr_url_ok() { [[ "$1" =~ ^https://github\.com/"$PC_REPO"/pull/[0-9]+$ ]]; }
 item_status()   { item_json "$1" | jq -r '.state.name // empty'; }
 item_assignee() { item_json "$1" | jq -r '.assignee.name // empty'; }
 item_labels()   { item_json "$1" | jq -r '.labels[]?.name'; }
-item_children() { item_json "$1" | jq -r '.children[]?.identifier'; }
+# Fails, rather than printing nothing, when the item cannot be read: an empty
+# "before" would make an existing sub-issue look new.
+item_children() { item_json "$1" | jq -er 'if type == "object" then [.children[]?.identifier] | join("\n") else error("unreadable") end'; }
 comment_count() { lin issue comment list "$1" --json 2>/dev/null | jq -r 'if type == "array" then length else empty end' 2>/dev/null; }
 landed() { [[ -n "$2" && "$1" == "$2" ]]; }
 comment_landed() { [[ -n "$1" && -n "$2" ]] && (( $2 > $1 )); }
@@ -378,10 +382,15 @@ for f in "$run_dir"/jira-actions/*.jsonl; do
           jlog "DRY: create sub-issue of $relates '$title' from $body_file ($mode)"
           continue
         fi
-        before=$(item_children "$relates")
+        if ! before=$(item_children "$relates"); then
+          jlog "FAIL create-slice ($title): cannot read the sub-issues of $relates, so a new one could not be confirmed"; continue
+        fi
         lin issue create --team "$PC_TRACKER_TEAM" --parent "$relates" --title "$title" \
           --description-file "$body_file" $labels --no-use-default-template --yes >/dev/null 2>&1
-        new=$(item_children "$relates" | grep -vxF -f <(print -r -- "$before") | head -1)
+        if ! after=$(item_children "$relates"); then
+          jlog "FAIL create-slice ($title): cannot read the sub-issues of $relates after creating; check it by hand"; continue
+        fi
+        new=$(print -r -- "$after" | grep -vxF -f <(print -r -- "$before") | grep . | head -1)
         if [[ -n "$new" ]]; then
           jlog "OK create-slice $new ($title) under $relates"
           mark_applied "$id"
