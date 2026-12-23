@@ -1,0 +1,413 @@
+#!/bin/zsh
+# Linear adapter — see trackers/README.md for the contract.
+#
+# Talks to Linear through the `linear` CLI (schpet/linear-cli, 4.x), which
+# reads its API key from the login keyring: that is why this runs in the
+# runner and never inside the agent sandbox. Every call passes --no-input, so
+# a missing value fails instead of waiting for a prompt nobody will answer.
+#
+# Invoked as: linear.sh dump <run_dir> | linear.sh replay <run_dir>
+# Configuration arrives through the environment, exported by bin/papercuts-daily.sh:
+#   PC_TRACKER_TEAM (required), PC_TRACKER_LABEL, PC_TRACKER_PARENT,
+#   PC_TRACKER_EMAIL (the owner: Linear identifies people by email),
+#   PC_EXCLUDE_LABELS (space separated), PC_STATUS_IN_PROGRESS,
+#   PC_STATUS_IN_REVIEW, PC_REPO, PC_CHECKOUT
+
+set -uo pipefail
+
+verb="${1:-}"
+run_dir="${2:-}"
+
+[[ -n "$verb" && -n "$run_dir" ]] || { print -r -- "usage: linear.sh <dump|replay> <run_dir>" >&2; exit 2; }
+run_dir="${run_dir:A}"
+
+# The CLI reads an optional per-repository config walking up from the cwd, as
+# thomctl does; run where the Jira adapter runs, so tracker.cwd means the same.
+tracker_cwd="${PC_TRACKER_CWD:-${PC_CHECKOUT:-$PWD}}"
+cd "$tracker_cwd" || { print -r -- "linear.sh: cannot cd into $tracker_cwd" >&2; exit 1; }
+
+[[ -n "${PC_TRACKER_TEAM:-}" ]] || { print -r -- "linear.sh: tracker.scope.team is not set (the team key, e.g. ABC)" >&2; exit 1; }
+[[ -n "${PC_TRACKER_LABEL:-}${PC_TRACKER_PARENT:-}" ]] \
+  || { print -r -- "linear.sh: set tracker.scope.label or tracker.scope.parent, or the whole team is in scope" >&2; exit 1; }
+
+lin() { linear --no-input "$@"; }
+jlog() { print -r -- "[$(date +%H:%M:%S)] $*" | tee -a "$run_dir/jira-actions.log"; }
+
+# One issue as `issue view` returns it, without comments. Both verbs read
+# `updatedAt` from here: park_filter compares the dump's value with the
+# replay's as strings, so they must come from the same command, verbatim.
+item_json()    { lin issue view "$1" --json --no-comments 2>/dev/null; }
+item_updated() { item_json "$1" | jq -r '.updatedAt // empty'; }
+
+# Every comment, resolved threads included, as [{author, created, body}] oldest
+# first. `issue view` drops resolved threads by default — exactly where an
+# answered question ends up — so read `comment list` and sort it here.
+item_comments() {
+  lin issue comment list "$1" --json 2>/dev/null | jq -c '
+    if type != "array" then error("not an array") else . end
+    | sort_by(.createdAt)
+    | map({author: (.user.displayName // .user.name // .externalUser.name // .botActor.name // "unknown"),
+           created: .createdAt, body: (.body // "")})'
+}
+
+# Linear priority: 0 none, 1 urgent … 4 low. Names for the agents, ranks for
+# the order of eligible.txt; none sorts after low.
+PRIORITY_NAME='{"0":"None","1":"Urgent","2":"High","3":"Medium","4":"Low"}'
+
+# --------------------------------------------------------------------------
+# dump
+# --------------------------------------------------------------------------
+if [[ "$verb" == "dump" ]]; then
+  mkdir -p "$run_dir/issues"
+
+  # The CLI returns 50 issues unless told otherwise: without `--limit all`, a
+  # busy label silently loses whatever sorts past the first page.
+  query=(issue query --team "$PC_TRACKER_TEAM" --json --limit all)
+  [[ -n "${PC_TRACKER_LABEL:-}" ]] && query+=(--label "$PC_TRACKER_LABEL")
+  raw=$(lin $query) || { print -r -- "linear.sh: issue query failed" >&2; exit 1; }
+  jq -e 'type == "array"' <<<"$raw" >/dev/null 2>&1 \
+    || { print -r -- "linear.sh: issue query did not return a JSON array" >&2; exit 1; }
+
+  # scope.parent: only that issue's sub-issues. `issue query` cannot filter on
+  # a parent, but the parent's view lists its children.
+  if [[ -n "${PC_TRACKER_PARENT:-}" ]]; then
+    children=$(item_json "$PC_TRACKER_PARENT" | jq -c '[.children[]?.identifier]') \
+      || { print -r -- "linear.sh: cannot read the sub-issues of $PC_TRACKER_PARENT" >&2; exit 1; }
+    [[ -n "$children" ]] || { print -r -- "linear.sh: cannot read $PC_TRACKER_PARENT" >&2; exit 1; }
+    raw=$(jq -c --argjson ch "$children" 'map(select(.identifier as $k | $ch | index($k)))' <<<"$raw")
+  fi
+
+  # The team filter is the CLI's, the label filter too; checked again here
+  # because this list is what the agents are allowed to touch.
+  jq --arg t "$PC_TRACKER_TEAM" --arg l "${PC_TRACKER_LABEL:-}" '
+    map(select(.team.key == $t) | select($l == "" or any(.labels[]?; .name == $l))
+        | {key: .identifier, summary: .title, status: .state.name, state_type: .state.type,
+           assignee: (.assignee.name // null), labels: [.labels[]?.name], url, priority})' \
+    <<<"$raw" >"$run_dir/candidates.json" || exit 1
+
+  # Eligible = still open (an allow-list of state types: the workflow also has
+  # `duplicate`, which a "not completed or canceled" rule would let through),
+  # unassigned or the owner's, and carrying none of the excluded labels.
+  # Ordered by priority, highest first; `sort_by` is stable, so items of equal
+  # priority keep the tracker's order. This file is the authorisation list
+  # `replay` validates against.
+  jq -r --arg me "${PC_TRACKER_EMAIL:-}" --arg ex "${PC_EXCLUDE_LABELS:-}" '
+    ($ex | split(" ") | map(select(. != ""))) as $exclude
+    | map(select(.state_type as $s | ["triage", "backlog", "unstarted", "started"] | index($s))
+          | select(.assignee == null or ($me != "" and .assignee == $me))
+          | select([.labels[] | . as $l | $exclude | index($l)] | all(. == null)))
+    | sort_by(if (.priority // 0) >= 1 and (.priority // 0) <= 4 then .priority else 9 end)
+    | .[].key' "$run_dir/candidates.json" >"$run_dir/eligible.txt" || exit 1
+
+  : >"$run_dir/updated.tsv"
+  while read -r key; do
+    [[ -z "$key" ]] && continue
+    # The contract promises the description *and* the comments. A missing
+    # one is not "nothing to say": abort rather than let an agent re-ask an
+    # item whose answer it never saw.
+    item=$(item_json "$key")
+    if [[ -z "$item" ]] || ! jq -e 'type == "object"' <<<"$item" >/dev/null 2>&1; then
+      print -r -- "linear.sh: could not read $key" >&2; exit 1
+    fi
+    if ! comments=$(item_comments "$key") || [[ -z "$comments" ]]; then
+      print -r -- "linear.sh: could not read the comments of $key" >&2; exit 1
+    fi
+    jq --argjson c "$comments" --argjson pn "$PRIORITY_NAME" '{
+        key: .identifier, summary: .title, description: (.description // ""),
+        status: .state.name, assignee: (.assignee.name // null), labels: [.labels[]?.name],
+        priority: ($pn[(.priority // 0) | tostring] // "None"), url,
+        parent: (.parent.identifier? // .parent // null), children: [.children[]?.identifier],
+        updated: .updatedAt, comments: $c}' <<<"$item" >"$run_dir/issues/$key.json" \
+      || { print -r -- "linear.sh: could not write the dump of $key" >&2; exit 1; }
+    upd=$(jq -r '.updatedAt // empty' <<<"$item")
+    if [[ -n "$upd" ]]; then
+      print -r -- "$key"$'\t'"$upd" >>"$run_dir/updated.tsv"
+    else
+      print -r -- "linear.sh: could not read the last update of $key" >&2
+    fi
+  done <"$run_dir/eligible.txt"
+
+  print -r -- "$(wc -l <"$run_dir/eligible.txt" | tr -d ' ') eligible"
+  exit 0
+fi
+
+# --------------------------------------------------------------------------
+# replay
+# --------------------------------------------------------------------------
+if [[ "$verb" != "replay" ]]; then
+  print -r -- "linear.sh: unknown verb '$verb'" >&2
+  exit 2
+fi
+
+[[ -f "$run_dir/eligible.txt" ]] || { print -r -- "linear.sh: no eligible.txt in $run_dir" >&2; exit 1; }
+
+# Guards, one line each. Checked before any CLI call: the CLI resolves `@git`
+# and `@jj` as issue references, so a key must never reach it unvalidated.
+is_eligible() { [[ -n "$1" ]] && grep -qxF -- "$1" "$run_dir/eligible.txt"; }
+inside_run_dir() { [[ -f "$1" && "${1:A}" == "$run_dir"/* ]]; }
+status_allowed() { [[ -n "$1" && ( "$1" == "${PC_STATUS_IN_PROGRESS:-}" || "$1" == "${PC_STATUS_IN_REVIEW:-}" ) ]]; }
+# Anchored at both ends, digits only: `pull/42/../../x` would pass a glob, and
+# the code host normalises it back to PR 42.
+pr_url_ok() { [[ "$1" =~ ^https://github\.com/"$PC_REPO"/pull/[0-9]+$ ]]; }
+
+# ---------------------------------------------------------------------------
+# The exit code is not evidence: confirm every write by reading the item back.
+# (The README tells how two other tracker CLIs print a failure and exit 0.)
+# ---------------------------------------------------------------------------
+item_status()   { item_json "$1" | jq -r '.state.name // empty'; }
+item_assignee() { item_json "$1" | jq -r '.assignee.name // empty'; }
+item_labels()   { item_json "$1" | jq -r '.labels[]?.name'; }
+item_children() { item_json "$1" | jq -r '.children[]?.identifier'; }
+comment_count() { lin issue comment list "$1" --json 2>/dev/null | jq -r 'if type == "array" then length else empty end' 2>/dev/null; }
+landed() { [[ -n "$2" && "$1" == "$2" ]]; }
+comment_landed() { [[ -n "$1" && -n "$2" ]] && (( $2 > $1 )); }
+
+# A member's profile URL is how Linear writes a mention: pasted bare into a
+# comment it becomes a mention that notifies. `@name` and `[name](url)` stay
+# plain text (see `linear markdown`).
+member_url() {
+  lin team members "$PC_TRACKER_TEAM" --json 2>/dev/null \
+    | jq -r --arg e "$1" 'map(select(.email == $e)) | .[0].url // empty'
+}
+
+dry() { [[ "${PAPERCUTS_DRY_JIRA:-0}" == "1" ]]; }
+
+# ---------------------------------------------------------------------------
+# A replay must be repeatable: `--replay-only` re-runs a directory whose queue
+# still holds the lines that already landed. The ledger holds one hash per
+# action CONFIRMED on the tracker (never a rejected or failed one, which must
+# stay retryable). The hash covers the queued line *and* its body file: an
+# agent that rewrites the body and queues the same line is asking for a new
+# comment.
+# ---------------------------------------------------------------------------
+applied_ledger="$run_dir/jira-actions.applied"
+action_id() {
+  local body_file; body_file=$(jq -r '.body_file // empty' <<<"$1" 2>/dev/null)
+  { print -r -- "$1"; [[ -f "$body_file" ]] && cat "$body_file"; } | shasum -a 256 | cut -d' ' -f1
+}
+already_applied() { [[ -f "$applied_ledger" ]] && grep -qxF -- "$1" "$applied_ledger"; }
+mark_applied() { dry || print -r -- "$1" >>"$applied_ledger"; }
+
+exclude=(${=PC_EXCLUDE_LABELS:-})
+hitl_label="${exclude[1]:-}"
+
+# Keys this replay really commented on, and keys an agent queued work for:
+# see the end of the loop.
+typeset -A commented worked
+: >"$run_dir/parked.tsv"
+
+setopt NULL_GLOB
+for f in "$run_dir"/jira-actions/*.jsonl; do
+  while read -r line; do
+    [[ -z "$line" ]] && continue
+    if ! action=$(jq -r '.action // empty' <<<"$line" 2>/dev/null); then
+      jlog "REJECT (unparseable): $line"
+      continue
+    fi
+    key=$(jq -r '.key // empty' <<<"$line")
+
+    id=$(action_id "$line")
+    if already_applied "$id"; then
+      jlog "SKIP $action $key (already applied by an earlier replay of this run)"
+      case "$action" in
+        comment|ask) commented[$key]=1 ;;
+        assign|transition) worked[$key]=1 ;;
+      esac
+      continue
+    fi
+
+    case "$action" in
+      comment)
+        body_file=$(jq -r '.body_file // empty' <<<"$line")
+        is_eligible "$key" || { jlog "REJECT comment: '$key' not eligible"; continue; }
+        inside_run_dir "$body_file" || { jlog "REJECT comment on $key: body_file outside the run dir or missing"; continue; }
+        if dry; then jlog "DRY: comment $key from $body_file"; continue; fi
+        before=$(comment_count "$key")
+        lin issue comment add "$key" --body-file "$body_file" --yes >/dev/null 2>&1
+        after=$(comment_count "$key")
+        if comment_landed "$before" "$after"; then
+          jlog "OK comment $key (comments $before -> $after)"
+          mark_applied "$id"
+          commented[$key]=1
+        else
+          jlog "FAIL comment $key (comment count stayed at ${before:-unknown} — nothing was posted)"
+        fi
+        ;;
+
+      ask)
+        # Questions only a human can answer before an agent can take the item:
+        # one comment that mentions the owner (and the reporter, when that is
+        # someone else on the team), then the hitl label, so the next runs
+        # leave the item alone until a human answers and removes it.
+        is_eligible "$key" || { jlog "REJECT ask: '$key' not eligible"; continue; }
+        if ! jq -e '(.questions | type == "array" and length >= 1 and length <= 5)
+                    and all(.questions[]; type == "string" and length > 0 and length <= 800)' \
+               <<<"$line" >/dev/null 2>&1; then
+          jlog "REJECT ask on $key: questions must be 1 to 5 non-empty strings"; continue
+        fi
+        if [[ -z "$hitl_label" ]]; then
+          jlog "REJECT ask on $key: no exclude label configured, so nothing would stop the next run from asking again"; continue
+        fi
+        owner_url=$(member_url "${PC_TRACKER_EMAIL:-}")
+        if [[ -z "$owner_url" ]]; then
+          jlog "REJECT ask on $key: ${PC_TRACKER_EMAIL:-tracker.owner.tracker_email} is not a member of team $PC_TRACKER_TEAM, so the owner cannot be mentioned"; continue
+        fi
+        mentions=("$owner_url")
+        reporter=$(item_json "$key" | jq -r '.creator.name // empty')
+        if [[ -n "$reporter" && "$reporter" != "${PC_TRACKER_EMAIL:-}" ]]; then
+          reporter_url=$(member_url "$reporter")
+          [[ -n "$reporter_url" ]] && mentions+=("$reporter_url")
+        fi
+        mkdir -p "$run_dir/asks"
+        body_file="$run_dir/asks/$key.md"
+        {
+          print -r -- "${(j: :)mentions} questions before an agent can pick this up. Labelled $hitl_label, so the daily paper-cut run skips it until they are answered:"
+          print
+          jq -r '.questions | to_entries[] | "\(.key + 1). \(.value | gsub("\n"; " "))"' <<<"$line"
+          print
+          print -r -- "Once answered, remove the $hitl_label label: the next run will pick it up or split it into smaller issues."
+        } >"$body_file"
+
+        if dry; then
+          jlog "DRY: ask $key — comment mentioning ${#mentions} member(s), then label $hitl_label"
+          continue
+        fi
+        before=$(comment_count "$key")
+        lin issue comment add "$key" --body-file "$body_file" --yes >/dev/null 2>&1
+        after=$(comment_count "$key")
+        if ! comment_landed "$before" "$after"; then
+          jlog "FAIL ask $key (comment count stayed at ${before:-unknown} — nothing was posted)"; continue
+        fi
+        jlog "OK ask $key (comment mentions ${#mentions} member(s))"
+        commented[$key]=1
+        # Recorded before the label: a failed label must not make a retry post
+        # the questions a second time.
+        mark_applied "$id"
+
+        # --add-label, never --label: that one replaces the whole label set.
+        lin issue update "$key" --add-label "$hitl_label" >/dev/null 2>&1
+        if item_labels "$key" | grep -qxF -- "$hitl_label"; then
+          jlog "OK label $key +$hitl_label"
+        else
+          jlog "FAIL label $key +$hitl_label (the questions are posted, but the next run will judge it again)"
+        fi
+        ;;
+
+      assign)
+        # Only ever to the owner: an `assignee` field in the queue is ignored.
+        is_eligible "$key" || { jlog "REJECT assign: '$key' not eligible"; continue; }
+        [[ -n "${PC_TRACKER_EMAIL:-}" ]] || { jlog "REJECT assign $key: tracker.owner.tracker_email is not set"; continue; }
+        worked[$key]=1
+        if dry; then jlog "DRY: assign $key to $PC_TRACKER_EMAIL"; continue; fi
+        lin issue update "$key" --assignee "$PC_TRACKER_EMAIL" >/dev/null 2>&1
+        now=$(item_assignee "$key")
+        if landed "$PC_TRACKER_EMAIL" "$now"; then
+          jlog "OK assign $key -> $now"
+          mark_applied "$id"
+        else
+          jlog "FAIL assign $key (assignee is '${now:-none}', not $PC_TRACKER_EMAIL)"
+        fi
+        ;;
+
+      transition)
+        want=$(jq -r '.status // empty' <<<"$line")
+        pr=$(jq -r '.pr // empty' <<<"$line")
+        is_eligible "$key" || { jlog "REJECT transition: '$key' not eligible"; continue; }
+        # Marked before the status is validated: a rejected transition still
+        # means an agent believed there was work on this item.
+        worked[$key]=1
+
+        # Two allowed destinations, and nothing else: a run can never mark an
+        # item Done, reopen one, or invent a status.
+        if ! status_allowed "$want"; then
+          jlog "REJECT transition $key: status '$want' not allowed (only '${PC_STATUS_IN_PROGRESS:-none}' and '${PC_STATUS_IN_REVIEW:-none}')"; continue
+        fi
+        if [[ "$want" == "${PC_STATUS_IN_REVIEW:-}" ]]; then
+          # A review transition is a claim that a pull request exists: check it.
+          if [[ -z "$pr" ]]; then
+            jlog "REJECT transition $key -> $want: no pr field, and this status is only reachable with a pull request"; continue
+          fi
+          if ! pr_url_ok "$pr"; then
+            jlog "REJECT transition $key -> $want: pr '$pr' is not a pull request URL under $PC_REPO"; continue
+          fi
+          if dry; then
+            jlog "DRY: would verify $pr before transitioning $key -> $want"
+          else
+            pr_state=$(gh pr view "$pr" --json state --jq '.state' 2>/dev/null)
+            if [[ -z "$pr_state" ]]; then
+              jlog "REJECT transition $key -> $want: $pr does not exist or is unreadable"; continue
+            fi
+            if [[ "$pr_state" != "OPEN" && "$pr_state" != "MERGED" ]]; then
+              jlog "REJECT transition $key -> $want: $pr is $pr_state"; continue
+            fi
+            jlog "verified $pr is $pr_state"
+          fi
+        fi
+
+        if dry; then jlog "DRY: transition $key -> $want"; continue; fi
+        was=$(item_status "$key")
+        lin issue update "$key" --state "$want" >/dev/null 2>&1
+        now=$(item_status "$key")
+        if landed "$want" "$now"; then
+          jlog "OK transition $key -> $want"
+          mark_applied "$id"
+        else
+          jlog "FAIL transition $key -> $want (item is still in '${now:-unknown}', was '${was:-unknown}')"
+        fi
+        ;;
+
+      create-slice)
+        # A slice is a sub-issue of the item it was cut from, in the same team,
+        # with the scope label so a later run can pick it up. mode `hitl` (the
+        # default, as in the Jira adapter) also gets the first exclude label:
+        # a human looks at it before any agent does.
+        title=$(jq -r '.title // empty' <<<"$line")
+        body_file=$(jq -r '.body_file // empty' <<<"$line")
+        mode=$(jq -r '.mode // "hitl"' <<<"$line")
+        relates=$(jq -r '.relates_to // empty' <<<"$line")
+        if [[ -z "$title" ]] || ! inside_run_dir "$body_file"; then
+          jlog "REJECT create-slice: missing title or body_file outside the run dir"; continue
+        fi
+        # The parent is what links the slice back, and the only place its
+        # creation can be confirmed: the CLI prints no key to parse.
+        is_eligible "$relates" || { jlog "REJECT create-slice: relates_to '$relates' not eligible"; continue; }
+        labels=()
+        [[ -n "${PC_TRACKER_LABEL:-}" ]] && labels+=(--label "$PC_TRACKER_LABEL")
+        [[ "$mode" != "afk" && -n "$hitl_label" ]] && labels+=(--label "$hitl_label")
+        if dry; then
+          jlog "DRY: create sub-issue of $relates '$title' from $body_file ($mode)"
+          continue
+        fi
+        before=$(item_children "$relates")
+        lin issue create --team "$PC_TRACKER_TEAM" --parent "$relates" --title "$title" \
+          --description-file "$body_file" $labels --no-use-default-template --yes >/dev/null 2>&1
+        new=$(item_children "$relates" | grep -vxF -f <(print -r -- "$before") | head -1)
+        if [[ -n "$new" ]]; then
+          jlog "OK create-slice $new ($title) under $relates"
+          mark_applied "$id"
+        else
+          jlog "FAIL create-slice ($title): no new sub-issue under $relates"
+        fi
+        ;;
+
+      *)
+        jlog "REJECT: unknown action '$action'"
+        ;;
+    esac
+  done <"$f"
+done
+
+# A key that got a comment and no assign or transition is one the run looked
+# at and dropped (or split). Record its last update as it stands now, after
+# every write of this replay, so that tomorrow "unchanged" means "nobody but
+# this job has touched it". Dry runs never get here with a key.
+for key in ${(k)commented}; do
+  (( ${+worked[$key]} )) && continue
+  upd=$(item_updated "$key")
+  if [[ -n "$upd" ]]; then
+    print -r -- "$key"$'\t'"$upd" >>"$run_dir/parked.tsv"
+    jlog "PARK $key (updated $upd) — held out of the next runs until it changes"
+  else
+    jlog "WARN could not read the last update of $key — it will be judged again next run"
+  fi
+done
