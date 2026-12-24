@@ -160,6 +160,22 @@ run_suite() { # <jira.sh to test>
   check "comment posted" 1 "$(grep -c 'comment EXP-1 canonical' $sb/calls)"
   check "path handed over has no .." 0 "$(grep -c '^path .*/\.\./' $sb/calls)"
 
+  print -r -- "a missing body_file is logged as missing"
+  print -r -- '{"action":"comment","key":"EXP-1","body_file":"'$run'/comments/nope.md"}' >>"$q"
+  replay
+  check "reason is missing" 1 "$(ok_in_log "REJECT comment on EXP-1: body_file missing ('$run/comments/nope.md'")"
+
+  print -r -- "a key that is not KEY-123 is rejected before any use"
+  # A newline makes grep -x match each line on its own, so this passed
+  # is_eligible; the / and .. would then reach asks/<key>.adf.json.
+  print -r -- '{"action":"ask","key":"../x\nEXP-1","questions":["shape?"]}' >>"$q"
+  print -r -- '{"action":"comment","key":"x\nEXP-1","body_file":"'$run'/comments/EXP-1.md"}' >>"$q"
+  print -r -- '{"action":"comment","key":"-EXP-1","body_file":"'$run'/comments/EXP-1.md"}' >>"$q"
+  replay
+  check "no ask for a malformed key" 0 "$(grep -c 'shape?' $sb/calls)"
+  check "no comment for a key with a newline" 0 "$(grep -cx 'comment x' $sb/calls)"
+  check "all rejected for their shape" 3 "$(ok_in_log 'key does not look like KEY-123')"
+
   print -r -- "a legit create-slice goes through"
   mkdir -p "$run/slices"; print -r -- "slice body" >"$run/slices/s1.md"
   print -r -- '{"action":"create-slice","title":"legit","body_file":"'$run'/slices/s1.md"}' >>"$q"
@@ -239,6 +255,8 @@ run_mutant "no size cap"                   '/body_reject="too big"/d'
 run_mutant "hard links allowed"            '/body_reject="hard link"/d'
 run_mutant "action_id reads unchecked"     's/check_body_file "$bf" \&\& cat -- "$body_path"/cat -- "$bf"/'
 run_mutant "tracker gets the raw path"     's/thomctl issue comment "$key" -f "$body_path"/thomctl issue comment "$key" -f "$body_file"/'
+run_mutant "missing reported as not regular" '/body_reject=missing; return 1; }$/{/-e /d;}'
+run_mutant "key shape not checked"         '/key does not look like KEY-123/d'
 run_mutant "asks dir not checked"          's/^ *asks_ok "$body_file" || .*/:/'
 run_mutant "every ask rejected"            's/^asks_ok() {/asks_ok() { return 1/'
 run_mutant "ask writes in place"           's|^ *tmp=$(mktemp .*|tmp=$body_file|'

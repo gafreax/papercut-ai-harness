@@ -169,7 +169,7 @@ fi
 
 [[ -f "$run_dir/eligible.txt" ]] || { print -r -- "jira.sh: no eligible.txt in $run_dir" >&2; exit 1; }
 
-is_eligible() { grep -qxF "$1" "$run_dir/eligible.txt"; }
+is_eligible() { grep -qxF -- "$1" "$run_dir/eligible.txt"; }
 # body_file comes from the agent-written queue, so it is untrusted.
 # check_body_file <raw> sets body_path (the canonical path, the only one to read
 # or hand to a tool) or body_reject (the reason), and fails on reject. Every
@@ -189,6 +189,7 @@ check_body_file() {
   [[ -n "$raw" ]]                  || { body_reject=missing; return 1; }
   [[ "$raw" == /* ]]               || { body_reject=relative; return 1; }
   [[ "$p" == "$root"/* ]]          || { body_reject=outside; return 1; }
+  [[ -e "$p" ]]                    || { body_reject=missing; return 1; }
   [[ -f "$p" ]]                    || { body_reject="not regular"; return 1; }
   zstat -H st -- "$p" 2>/dev/null  || { body_reject="not regular"; return 1; }
   (( st[size] <= body_max ))       || { body_reject="too big"; return 1; }
@@ -275,6 +276,13 @@ for f in "$run_dir"/jira-actions/*.jsonl; do
       continue
     fi
     key=$(jq -r '.key // empty' <<<"$line")
+    # The key reaches grep, file names (asks/<key>.adf.json) and CLI arguments.
+    # A newline made grep -x match each line alone, so "<junk>\nKEY-1" passed
+    # is_eligible; a / or .. would leave asks/, a leading - reads as a flag.
+    # Empty stays allowed: create-slice has no key, the others reject it.
+    if [[ -n "$key" && ! "$key" =~ '^[A-Za-z][A-Za-z0-9]*-[0-9]+$' ]]; then
+      jlog "REJECT $action: key does not look like KEY-123 (${(q+)key})"; continue
+    fi
 
     id=$(action_id "$line")
     if already_applied "$id"; then
