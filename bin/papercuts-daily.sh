@@ -242,6 +242,8 @@ export PC_TRACKER_EMAIL="$(cfg '.tracker.owner.tracker_email')"
 # Needed only by `ask`: a mention is addressed by account id, not by name.
 export PC_TRACKER_ACCOUNT_ID="$(cfg '.tracker.owner.tracker_account_id')"
 export PC_EXCLUDE_LABELS="$(cfg_arr '.tracker.exclude_labels' | tr '\n' ' ')"
+# The same list as a JSON array, for trackers whose labels can contain spaces.
+export PC_EXCLUDE_LABELS_JSON="$(jq -c '.tracker.exclude_labels // []' "$CONFIG")"
 # The only two statuses the broker may move an item to. `in_progress_status` is
 # the older single-status spelling, still honoured so an existing config works.
 export PC_STATUS_IN_PROGRESS="$(cfg '.tracker.statuses.in_progress // .tracker.in_progress_status')"
@@ -313,9 +315,16 @@ git ls-remote --heads origin 2>/dev/null | awk '{print $2}' | sort >"$RUN_DIR/re
 # The agents are sandboxed and the tracker CLIs authenticate from the keyring,
 # which the sandbox blocks. So everything they need to READ is dumped here;
 # everything they want to WRITE goes through the broker at the bottom.
-if ! zsh "$TRACKER" dump "$RUN_DIR" >>"$LOG" 2>&1; then
-  abort "tracker dump failed — is the CLI still authenticated?${tracker_auth_check:+ ('$tracker_auth_check')}"
-fi
+# An adapter may say why it failed: 4 = the login was rejected, 5 = the
+# tracker was unreachable or rate limited. Anything else keeps the old hint.
+zsh "$TRACKER" dump "$RUN_DIR" >>"$LOG" 2>&1
+dump_rc=$?
+case "$dump_rc" in
+  0) ;;
+  4) abort "tracker dump failed — the tracker rejected the login${tracker_auth_check:+ ('$tracker_auth_check')}" ;;
+  5) abort "tracker dump failed — the tracker was unreachable or rate limited the request; nothing to renew, try again later (details in $LOG)" ;;
+  *) abort "tracker dump failed — is the CLI still authenticated?${tracker_auth_check:+ ('$tracker_auth_check')}" ;;
+esac
 
 # Before anything reads eligible.txt: it is both the agents' whole world and
 # the broker's authorisation list, so an item held out here can be neither

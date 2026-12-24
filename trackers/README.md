@@ -121,24 +121,45 @@ one implementation, it would quietly grow Jira-shaped assumptions.
 
 Set `tracker.kind` to `"linear"` and `tracker.scope.team` to the team key
 (`ABC`). The scope is that team plus `scope.label`, `scope.parent` (its
-sub-issues), or both. People are identified by email, so the owner is
-`tracker.owner.tracker_email`; `tracker_user` and `tracker_account_id` are not
-used. Status names are the team's workflow state names, verbatim (`linear team
-states <TEAM>` lists them; a double space in a name matters).
+sub-issues), or both; team and labels match without case, as in Linear. The
+owner is `tracker.owner.tracker_email`, looked up in the team's member list
+and compared by user id from there; `tracker_user` and `tracker_account_id`
+are not used. Status names are the team's workflow state names, verbatim
+(`linear team states <TEAM>` lists them; a double space in a name matters).
 
+- The CLI never runs in the checkout: it loads `.env` and `.linear.toml` from
+  its working directory, and a `.env` there can point it, API key included,
+  at another host. It runs from an empty directory under
+  `~/.local/state/papercuts/`, with `.env` loading off and an environment
+  rebuilt from scratch; `gh` likewise, keeping only its own token.
+- Every failed CLI call is logged as one `ERROR system=… verb=… key=… exit=…
+  category=… stderr=…` line, using the exit codes `linear --help` documents
+  (4 login rejected, 5 unreachable or rate limited, …), and FAIL/REJECT lines
+  quote it. `dump` exits 4 or 5 in those two cases, so the runner's hint names
+  the real cause.
 - Eligible: an open state type (triage, backlog, unstarted, started — so
   completed, canceled and duplicate are out), unassigned or the owner's, none
-  of `exclude_labels`. As in `jira.sh`, the dump assigns the unassigned ones
-  among them to the owner (confirmed by reading back; a failed assign leaves
-  the item unassigned and eligible). In dry mode it only pretends.
-- Agent-written bodies (comments, `ask` questions, slice descriptions) are
-  Markdown, where a member's profile URL notifies that member: the adapter
-  strips every `linear.app/<workspace>/profiles/…` URL from them and logs it.
-  The only mentions left are the ones `ask` adds itself.
-- `create-slice` makes a sub-issue of `relates_to` (required) in the same team,
-  with `scope.label`; mode `hitl`, the default, also gets the first
-  `exclude_labels` entry. Its creation is confirmed by the new child appearing
-  under `relates_to`, since the CLI prints no key.
+  of `exclude_labels` (passed as `PC_EXCLUDE_LABELS_JSON`, since a Linear
+  label can contain spaces). As in `jira.sh`, the dump assigns the unassigned
+  ones to the owner, after a fresh read confirms nobody took them meanwhile.
+  It aborts if the CLI's JSON lacks a state type, team key or assignee id.
+- `updated.tsv` and `parked.tsv` hold an item's last activity: the later of
+  `updatedAt` and its newest comment, because a comment does not change
+  `updatedAt` in Linear and a human reply must unpark the item.
+- Agent-written text (comments, `ask` questions, slice titles and bodies) that
+  links a Linear profile, in any case or encoding, is rejected: in Linear
+  Markdown that link notifies the person. The only mentions are the ones
+  `ask` adds itself.
+- `create-slice` needs `relates_to`. With `scope.parent` the slice is a
+  sub-issue of that parent, related to `relates_to`; with a label scope only,
+  a sub-issue of `relates_to`. It carries `scope.label`; mode `hitl`, the
+  default, also gets the first `exclude_labels` entry. The CLI prints no key,
+  so creation is confirmed by the parent's new child.
+- A comment is confirmed by finding its text among the new comments, not by a
+  count. When a read-back itself fails, the action is `UNKNOWN`: recorded in
+  `jira-actions.unknown` and held from automatic retry until a human has
+  checked the item and deleted the line.
 - `ask` adds the label with `--add-label`, never `--label`, which replaces the
   whole set.
-- `tests/linear-adapter.sh` covers the contract against a `linear` stub.
+- `tests/linear-adapter.sh` covers the contract against `linear` and `gh`
+  stubs, with one mutant per guard.
