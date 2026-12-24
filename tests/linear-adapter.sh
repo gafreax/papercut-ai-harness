@@ -49,7 +49,7 @@ print -r -- "$*" >>"$SB/calls"
 pos=(); labels=(); add_labels=(); typeset -A o
 while (( $# )); do
   case "$1" in
-    --team|--limit|--body-file|-a|--assignee|-s|--state|-t|--title|--description-file|--parent)
+    --team|--limit|--body-file|-a|--assignee|-s|--state|-t|--title|--description-file|--parent|--variable)
       o[$1]="$2"; shift 2 ;;
     -l|--label) labels+=("$2"); shift 2 ;;
     --add-label) add_labels+=("$2"); shift 2 ;;
@@ -72,13 +72,18 @@ case "${pos[1]:-} ${pos[2]:-} ${pos[3]:-}" in
     limit="${o[--limit]:-50}"; [[ "$limit" == all ]] && limit=100000
     jq --arg t "${o[--team]:-}" --arg l "${labels[1]:-}" --argjson n "$limit" '
       [.issues[] | select(.team.key == $t) | select($l == "" or any(.labels[]; .name == $l))
-       | del(.description, .comments, .creator, .parent)] | .[:$n]' "$db" ;;
+       | del(.description, .comments, .creator, .parent)
+      | .assignee |= (if . then {id, name, displayName, initials: "XX"} else null end)] | .[:$n]' "$db" ;;
   "issue view "*)
     [[ -e "$SB/fail_read" ]] && exit 1
     has "${pos[3]}"
     jq --arg k "${pos[3]}" --arg nc "${o[--no-comments]:-}" '
       . as $db | .issues[] | select(.identifier == $k)
       | . + {children: [$db.issues[] | select(.parent == $k) | {identifier, title, state: {name: .state.name}}]}
+      # The real view has no user ids, and the parent is an object.
+      | .assignee |= (if . then {name, displayName} else null end)
+      | .creator |= (if . then {name, displayName} else null end)
+      | .parent |= (if . then {identifier: ., title: "Title of \(.)", state: {name: "Backlog"}} else null end)
       | if $nc == "1" then del(.comments) else .comments |= map(select(.resolvedAt == null)) end' "$db" ;;
   "issue comment list")
     [[ -e "$SB/fail_read" || -e "$SB/fail_comments" ]] && exit 1
@@ -96,7 +101,8 @@ case "${pos[1]:-} ${pos[2]:-} ${pos[3]:-}" in
     write_ok || exit 0
     k="${pos[3]}"; ts=$(tick)
     if [[ -n "${o[-a]:-}" ]]; then
-      save --arg k "$k" --arg a "${o[-a]}" '(.issues[] | select(.identifier == $k)).assignee = {name: $a, displayName: ($a | split("@")[0])}'
+      save --arg k "$k" --arg a "${o[-a]}" '(.members[] | select(.email == $a) | {id, name, displayName}) as $m
+        | (.issues[] | select(.identifier == $k)).assignee = $m'
     fi
     if [[ -n "${o[-s]:-}" ]]; then
       jq -e --arg s "${o[-s]}" 'any(.states[]; .name == $s)' "$db" >/dev/null \
@@ -117,8 +123,15 @@ case "${pos[1]:-} ${pos[2]:-} ${pos[3]:-}" in
       .issues += [{identifier: $id, title: $t, description: $d, url: "https://linear.app/acme/issue/\($id)",
         updatedAt: $ts, priority: 0, state: {name: "Backlog", type: "backlog"}, assignee: null,
         labels: $labels, team: {key: $team}, parent: (if $p == "" then null else $p end),
-        creator: {name: "owner@example.com"}, comments: []}]'
+        creator: (.members[0] | {id, name, displayName}), comments: []}]'
     print -r -- "Created ABC-$n" ;;
+  "api "*)
+    # Only the read-only identity lookup the adapter makes.
+    [[ -e "$SB/fail_read" ]] && exit 1
+    k="${o[--variable]#id=}"; has "$k"
+    jq --arg k "$k" '.issues[] | select(.identifier == $k)
+      | {data: {issue: {assignee: (if .assignee then {id: .assignee.id} else null end),
+                        creator: (if .creator then {id: .creator.id} else null end)}}}' "$db" ;;
   "team members "*)
     [[ -e "$SB/fail_read" ]] && exit 1
     jq '.members' "$db" ;;
@@ -148,9 +161,9 @@ issue() { # <key> <priority> <state type> <assignee email|""> <labels csv> [team
     priority: $p,
     state: ({backlog: {name: "Backlog"}, unstarted: {name: "Todo"}, started: {name: "In Progress"},
              completed: {name: "Done"}, canceled: {name: "Canceled"}, duplicate: {name: "Duplicate"}}[$st] + {type: $st}),
-    assignee: (if $a == "" then null else {name: $a, displayName: ($a | split("@")[0])} end),
+    assignee: (if $a == "" then null else $a end),
     labels: ($l | split(",") | map({name: .})), team: {key: $t}, parent: null,
-    creator: {name: "other@example.com"}, comments: []}'
+    creator: "other@example.com", comments: []}'
 }
 
 make_db() { # <sandbox>
@@ -177,16 +190,22 @@ make_db() { # <sandbox>
           {body: "Second, answered", createdAt: "2026-12-02T10:00:00.000Z", resolvedAt: null, user: {name: "other@example.com", displayName: "Other"}},
           {body: "First, resolved thread", createdAt: "2026-12-01T10:00:00.000Z", resolvedAt: "2026-12-03T10:00:00.000Z", user: {name: "owner@example.com", displayName: "Owner"}},
           {body: "From an integration", createdAt: "2026-12-04T10:00:00.000Z", resolvedAt: null, user: null}]
-      elif .identifier == "ABC-2" then .creator = {name: "owner@example.com"}
+      elif .identifier == "ABC-2" then .creator = "owner@example.com"
       else . end)),
+    # As the real CLI: `name` is the full name, never the email.
     members: [
-      {name: "owner", displayName: "Owner", email: "owner@example.com", url: $ou},
-      {name: "other", displayName: "Other", email: "other@example.com", url: $xu}],
+      {id: "u-owner", name: "Olive Owner", displayName: "olive", email: "owner@example.com", url: $ou},
+      {id: "u-other", name: "Oscar Other", displayName: "oscar", email: "other@example.com", url: $xu}],
     states: [
       {name: "Backlog", type: "backlog"}, {name: "Todo", type: "unstarted"},
       {name: "In Progress", type: "started"}, {name: "To  Review", type: "started"},
       {name: "Done", type: "completed"}]
-  }' >"$sb/db.json"
+  }
+  # Users as the API has them: an id, the full name, a display name.
+  | .members as $m
+  | .issues |= map(.assignee |= (. as $e | if . then ($m[] | select(.email == $e) | {id, name, displayName}) else null end)
+                 | .creator |= (. as $e | $m[] | select(.email == $e) | {id, name, displayName}))
+  ' >"$sb/db.json"
 }
 
 field() { jq -r --arg k "$2" ".issues[] | select(.identifier == \$k) | $3" "$1/db.json"; }
@@ -224,8 +243,8 @@ run_suite() { # <linear.sh to test>
   check "hitl is out" 0 "$(grep -cx ABC-5 "$run/eligible.txt")"
   check "completed, canceled and duplicate are out" 0 "$(grep -cxE 'ABC-[678]' "$run/eligible.txt")"
   check "outside the label is out" 0 "$(grep -cx ABC-9 "$run/eligible.txt")"
-  check "candidates hold the assignee as a scalar" "$OTHER" \
-    "$(jq -r '.[] | select(.key == "ABC-4") | .assignee' "$run/candidates.json")"
+  check "candidates hold the assignee by name and id" "oscar|u-other" \
+    "$(jq -r '.[] | select(.key == "ABC-4") | "\(.assignee)|\(.assignee_id)"' "$run/candidates.json")"
   check "candidates carry summary and status" "Title of ABC-2|In Progress" \
     "$(jq -r '.[] | select(.key == "ABC-2") | "\(.summary)|\(.status)"' "$run/candidates.json")"
   check "issue file has summary and description" "Title of ABC-1|Description of ABC-1" \
@@ -239,38 +258,42 @@ run_suite() { # <linear.sh to test>
   check "updated.tsv verbatim, read after the dump's own assign" "ABC-1"$'\t'"$(field "$sb" ABC-1 .updatedAt)" "$(grep '^ABC-1	' "$run/updated.tsv")"
   check "updated.tsv verbatim for an untouched item" "ABC-2"$'\t'"2026-12-20T09:00:00.000Z" "$(grep '^ABC-2	' "$run/updated.tsv")"
   check "an issue file per eligible key" 59 "$(ls "$run/issues" | wc -l | tr -d ' ')"
-  check "unassigned eligible items are assigned to the owner" "$OWNER $OWNER $OWNER" \
-    "$(jq -r '[.issues[] | select(.identifier == ("ABC-1", "ABC-3", "ABC-10")) | .assignee.name] | join(" ")' "$sb/db.json")"
-  check "excluded, closed and others' items are not assigned" "$OTHER null null null" \
-    "$(jq -r '[.issues[] | select(.identifier == ("ABC-5", "ABC-6", "ABC-8", "ABC-4")) | .assignee.name // "null"] | join(" ")' "$sb/db.json")"
+  check "unassigned eligible items are assigned to the owner" "u-owner u-owner u-owner" \
+    "$(jq -r '[.issues[] | select(.identifier == ("ABC-1", "ABC-3", "ABC-10")) | .assignee.id] | join(" ")' "$sb/db.json")"
+  check "excluded, closed and others' items are not assigned" "u-other null null null" \
+    "$(jq -r '[.issues[] | select(.identifier == ("ABC-5", "ABC-6", "ABC-8", "ABC-4")) | .assignee.id // "null"] | join(" ")' "$sb/db.json")"
   check "one assign per unassigned eligible item, nothing else written" 3 "$(writes)"
-  check "candidates show the new owner" "$OWNER" "$(jq -r '.[] | select(.key == "ABC-1") | .assignee' "$run/candidates.json")"
+  check "candidates show the new owner" "u-owner" "$(jq -r '.[] | select(.key == "ABC-1") | .assignee_id' "$run/candidates.json")"
+  check "the owner's own items are eligible, though their name is not the email" 1 "$(count '^ABC-2$' "$run/eligible.txt")"
+  check "issue file carries the parent key" "null" "$(jq -r '.parent' "$run/issues/ABC-1.json")"
 
   print -r -- "dump: scope.parent narrows to that issue's sub-issues"
   jq '(.issues[] | select(.identifier == "ABC-3" or .identifier == "ABC-10")).parent = "ABC-1"' "$sb/db.json" >"$sb/db.tmp" && mv "$sb/db.tmp" "$sb/db.json"
   PC_TRACKER_PARENT=ABC-1 dump "$sb/run-parent"
   check "only the parent's children" "ABC-10 ABC-3" "$(tr '\n' ' ' <"$sb/run-parent/eligible.txt" | sed 's/ $//')"
+  check "a sub-issue's file names its parent" "ABC-1" "$(jq -r '.parent' "$sb/run-parent/issues/ABC-3.json")"
 
   print -r -- "dump: an assign that does not land"
   make_db "$sb"; touch "$sb/noop"
   zsh "$adapter" dump "$sb/run-noop" >/dev/null 2>"$sb/noop.err"; check "dump still exits 0" 0 $?
   rm "$sb/noop"
   check "the failure is reported" 1 "$(count 'could not assign ABC-1 ' "$sb/noop.err")"
-  check "candidates keep it unassigned" null "$(jq -r '.[] | select(.key == "ABC-1") | .assignee' "$sb/run-noop/candidates.json")"
+  check "candidates keep it unassigned" null "$(jq -r '.[] | select(.key == "ABC-1") | .assignee_id' "$sb/run-noop/candidates.json")"
   check "it stays eligible, as in jira.sh" 1 "$(count '^ABC-1$' "$sb/run-noop/eligible.txt")"
 
   print -r -- "dump: dry mode assigns nothing"
   make_db "$sb"; before=$(writes)
   PAPERCUTS_DRY_JIRA=1 dump "$sb/run-dry"
   check "dry dump writes nothing" "$before" "$(writes)"
-  check "dry dump shows the item as the owner's" "$OWNER" "$(jq -r '.[] | select(.key == "ABC-1") | .assignee' "$sb/run-dry/candidates.json")"
-  check "and the tracker still has it unassigned" null "$(field "$sb" ABC-1 '.assignee.name // "null"')"
+  check "dry dump shows the item as the owner's" "u-owner" "$(jq -r '.[] | select(.key == "ABC-1") | .assignee_id' "$sb/run-dry/candidates.json")"
+  check "and the tracker still has it unassigned" null "$(field "$sb" ABC-1 '.assignee.id // "null"')"
 
   print -r -- "dump: fails loudly"
   touch "$sb/fail_read"; dump "$sb/run-fail"; check "CLI failure aborts the dump" 1 $(( $? != 0 )); rm "$sb/fail_read"
   touch "$sb/garbage"; dump "$sb/run-garbage"; check "non-JSON output aborts the dump" 1 $(( $? != 0 )); rm "$sb/garbage"
   touch "$sb/fail_comments"; dump "$sb/run-nocomments"; check "unreadable comments abort the dump" 1 $(( $? != 0 )); rm "$sb/fail_comments"
   PC_TRACKER_TEAM="" dump "$sb/run-noteam"; check "no team configured aborts the dump" 1 $(( $? != 0 ))
+  PC_TRACKER_EMAIL=stranger@example.com dump "$sb/run-stranger"; check "an owner outside the team aborts the dump" 1 $(( $? != 0 ))
 
   # From here on the replay works on a fresh tracker and a small, known
   # authorisation list.
@@ -323,7 +346,7 @@ run_suite() { # <linear.sh to test>
     print -r -- '{"action":"transition","key":"ABC-2","status":"To  Review","pr":"https://github.com/org/repo/pull/42"}'
     print -r -- '{"action":"ask","key":"ABC-3","questions":["Which tables?","Sticky header?","Ask https://linear.app/elsewhere/profiles/eve please"]}'
     print -r -- '{"action":"create-slice","title":"Piece one","body_file":"'$run'/slices/s1.md","mode":"afk","relates_to":"ABC-1"}'
-    print -r -- '{"action":"create-slice","title":"Piece two","body_file":"'$run'/slices/s1.md","mode":"hitl","relates_to":"ABC-1"}'
+    print -r -- '{"action":"create-slice","title":"Piece two https://linear.app/acme/profiles/other","body_file":"'$run'/slices/s1.md","mode":"hitl","relates_to":"ABC-1"}'
   } >"$q/ok.jsonl"
   replay
   check "comment posted" "morning" "$(field "$sb" ABC-1 '.comments[-1].body')"
@@ -332,8 +355,8 @@ run_suite() { # <linear.sh to test>
   check "the question itself is kept" 1 "$(field "$sb" ABC-3 '.comments[-1].body' | grep -c '^3\. Ask  please$')"
   check "profile URL stripped from a slice body" "slice body  end" \
     "$(jq -r '.issues[] | select(.title == "Piece one") | .description' "$sb/db.json")"
-  check "every strip logged (both slices share a body)" 4 "$(logged 'STRIP profile')"
-  check "assign goes to the owner, whatever the queue says" "$OWNER" "$(field "$sb" ABC-2 '.assignee.name')"
+  check "every strip logged (two slice bodies, one title)" 5 "$(logged 'STRIP profile')"
+  check "assign goes to the owner, whatever the queue says" "u-owner" "$(field "$sb" ABC-2 '.assignee.id')"
   check "transition to a two-space status" "To  Review" "$(field "$sb" ABC-2 '.state.name')"
   check "ask mentions the owner by profile URL" 1 "$(field "$sb" ABC-3 '.comments[-1].body' | grep -cF "$OWNER_URL")"
   check "ask mentions the reporter too" 1 "$(field "$sb" ABC-3 '.comments[-1].body' | grep -cF "$OTHER_URL")"
@@ -343,7 +366,8 @@ run_suite() { # <linear.sh to test>
   check "afk slice: sub-issue of relates_to, scope label only" "ABC-1|papercut" \
     "$(jq -r '.issues[] | select(.title == "Piece one") | "\(.parent)|\([.labels[].name] | join(","))"' "$sb/db.json")"
   check "hitl slice also carries the hitl label" "papercut,hitl" \
-    "$(jq -r '.issues[] | select(.title == "Piece two") | [.labels[].name] | join(",")' "$sb/db.json")"
+    "$(jq -r '.issues[] | select(.title | startswith("Piece two")) | [.labels[].name] | join(",")' "$sb/db.json")"
+  check "profile URL stripped from a slice title" "Piece two " "$(jq -r '.issues[] | select(.title | startswith("Piece two")) | .title' "$sb/db.json")"
   check "slices skip the team's default template" 2 "$(grep -c '^issue create .*--no-use-default-template' "$sb/calls")"
   check "every valid action logged OK" 7 "$(logged '] OK (comment|assign|transition|ask|create-slice) ')"
   check "comment-only key parked with the value after the write" "$(field "$sb" ABC-1 .updatedAt)" \
@@ -414,6 +438,7 @@ typeset -A mutants=(
   "body file in run dir" 's/^inside_run_dir() .*/inside_run_dir() { [[ -f "$1" ]]; }/'
   "dump assign"          's/^assign_owner() .*/assign_owner() { return 0; }/'
   "assign read-back"     's/^assign_owner() .*/assign_owner() { lin issue update "$1" --assignee "$PC_TRACKER_EMAIL" >\/dev\/null 2>\&1; }/'
+  "owner compared by name" 's/assignee_id: (.assignee.id \/\/ null)/assignee_id: (.assignee.name \/\/ null)/'
   "profile URL strip"    's/^strip_profiles() .*/strip_profiles() { cat; }/'
   "PR URL anchoring"     's/^pr_url_ok() .*/pr_url_ok() { [[ "$1" == https:\/\/github.com\/"$PC_REPO"\/pull\/* ]]; }/'
 )

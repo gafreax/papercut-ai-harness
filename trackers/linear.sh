@@ -50,11 +50,37 @@ item_comments() {
            created: .createdAt, body: (.body // "")})'
 }
 
-item_assignee() { item_json "$1" | jq -r '.assignee.name // empty'; }
+dry() { [[ "${PAPERCUTS_DRY_JIRA:-0}" == "1" ]]; }
+
+# ---------------------------------------------------------------------------
+# People are compared by user id, never by name. The CLI's `name` is the full
+# name (it equals the email only for some accounts), and `issue view` carries
+# no ids at all. The team's member list has email, id and profile URL, so the
+# owner is resolved there once, from tracker.owner.tracker_email; an issue's
+# assignee and creator ids come from a read-only GraphQL query.
+# ---------------------------------------------------------------------------
+MEMBERS=$(lin team members "$PC_TRACKER_TEAM" --json 2>/dev/null)
+jq -e 'type == "array"' <<<"$MEMBERS" >/dev/null 2>&1 || MEMBERS='[]'
+member_field() { jq -r --arg by "$1" --arg v "$2" --arg f "$3" 'map(select(.[$by] == $v)) | .[0][$f] // empty' <<<"$MEMBERS"; }
+OWNER_ID=$(member_field email "${PC_TRACKER_EMAIL:-}" id)
+item_people() { lin api 'query($id: String!) { issue(id: $id) { assignee { id } creator { id } } }' --variable "id=$1" 2>/dev/null; }
+item_assignee_id() { item_people "$1" | jq -r '.data.issue.assignee.id // empty'; }
+item_creator_id() { item_people "$1" | jq -r '.data.issue.creator.id // empty'; }
+
 landed() { [[ -n "$2" && "$1" == "$2" ]]; }
 # Assign to the owner and say whether it landed, read back: the exit code is
 # not evidence (see replay). Used by the dump and by the `assign` verb.
-assign_owner() { lin issue update "$1" --assignee "$PC_TRACKER_EMAIL" >/dev/null 2>&1; landed "$PC_TRACKER_EMAIL" "$(item_assignee "$1")"; }
+assign_owner() { lin issue update "$1" --assignee "$PC_TRACKER_EMAIL" >/dev/null 2>&1; landed "$OWNER_ID" "$(item_assignee_id "$1")"; }
+
+# What makes a candidate eligible apart from its assignee, shared by the
+# dump's assign and its eligibility so the two cannot drift: an open state
+# (an allow-list of state types: the workflow also has `duplicate`, which a
+# "not completed or canceled" rule would let through) and none of the
+# excluded labels. Needs `--arg ex "$PC_EXCLUDE_LABELS"`.
+OPEN_NOT_EXCLUDED='def open_not_excluded:
+  ($ex | split(" ") | map(select(. != ""))) as $exclude
+  | select(.state_type as $s | ["triage", "backlog", "unstarted", "started"] | index($s))
+  | select([.labels[] | . as $l | $exclude | index($l)] | all(. == null));'
 
 # Linear priority: 0 none, 1 urgent … 4 low. Names for the agents, ranks for
 # the order of eligible.txt; none sorts after low.
@@ -65,6 +91,9 @@ PRIORITY_NAME='{"0":"None","1":"Urgent","2":"High","3":"Medium","4":"Low"}'
 # --------------------------------------------------------------------------
 if [[ "$verb" == "dump" ]]; then
   mkdir -p "$run_dir/issues"
+
+  # Without the owner's id, nobody's items can be told from the owner's.
+  [[ -n "$OWNER_ID" ]] || { print -r -- "linear.sh: ${PC_TRACKER_EMAIL:-tracker.owner.tracker_email (unset)} is not a member of team $PC_TRACKER_TEAM (or the member list is unreadable)" >&2; exit 1; }
 
   # The CLI returns 50 issues unless told otherwise: without `--limit all`, a
   # busy label silently loses whatever sorts past the first page.
@@ -88,7 +117,8 @@ if [[ "$verb" == "dump" ]]; then
   jq --arg t "$PC_TRACKER_TEAM" --arg l "${PC_TRACKER_LABEL:-}" '
     map(select(.team.key == $t) | select($l == "" or any(.labels[]?; .name == $l))
         | {key: .identifier, summary: .title, status: .state.name, state_type: .state.type,
-           assignee: (.assignee.name // null), labels: [.labels[]?.name], url, priority})' \
+           assignee: (.assignee.displayName // .assignee.name // null), assignee_id: (.assignee.id // null),
+           labels: [.labels[]?.name], url, priority})' \
     <<<"$raw" >"$run_dir/candidates.json" || exit 1
 
   # Unassigned items in scope are the owner's to take, as in the Jira adapter:
@@ -96,41 +126,33 @@ if [[ "$verb" == "dump" ]]; then
   # up. Only items that are otherwise eligible (open, no excluded label);
   # items assigned to someone else are never touched. A failed assign leaves
   # the item unassigned, and still eligible, as in jira.sh.
+  owner_name=$(member_field id "$OWNER_ID" displayName)
   set_candidate_owner() {
-    jq --arg k "$1" --arg me "$PC_TRACKER_EMAIL" 'map(if .key == $k then .assignee = $me else . end)' \
+    jq --arg k "$1" --arg id "$OWNER_ID" --arg name "$owner_name" \
+      'map(if .key == $k then .assignee = $name | .assignee_id = $id else . end)' \
       "$run_dir/candidates.json" >"$run_dir/candidates.json.tmp" && mv "$run_dir/candidates.json.tmp" "$run_dir/candidates.json"
   }
-  if [[ -n "${PC_TRACKER_EMAIL:-}" ]]; then
-    for key in $(jq -r --arg ex "${PC_EXCLUDE_LABELS:-}" '
-        ($ex | split(" ") | map(select(. != ""))) as $exclude
-        | .[] | select(.assignee == null)
-        | select(.state_type as $s | ["triage", "backlog", "unstarted", "started"] | index($s))
-        | select([.labels[] | . as $l | $exclude | index($l)] | all(. == null)) | .key' "$run_dir/candidates.json"); do
-      # A rehearsal writes nothing to the tracker, this included; the item
-      # still counts as assigned so it sees the same candidates a real run would.
-      if [[ "${PAPERCUTS_DRY_JIRA:-0}" == "1" ]]; then
-        print -r -- "dry: would assign $key to $PC_TRACKER_EMAIL (unassigned)"
-        set_candidate_owner "$key"
-      elif assign_owner "$key"; then
-        print -r -- "assigned $key to $PC_TRACKER_EMAIL (was unassigned)"
-        set_candidate_owner "$key"
-      else
-        print -r -- "linear.sh: could not assign $key to $PC_TRACKER_EMAIL" >&2
-      fi
-    done
-  fi
+  for key in $(jq -r --arg ex "${PC_EXCLUDE_LABELS:-}" "$OPEN_NOT_EXCLUDED"'
+      .[] | select(.assignee_id == null) | open_not_excluded | .key' "$run_dir/candidates.json"); do
+    # A rehearsal writes nothing to the tracker, this included; the item
+    # still counts as assigned so it sees the same candidates a real run would.
+    if dry; then
+      print -r -- "dry: would assign $key to $PC_TRACKER_EMAIL (unassigned)"
+      set_candidate_owner "$key"
+    elif assign_owner "$key"; then
+      print -r -- "assigned $key to $PC_TRACKER_EMAIL (was unassigned)"
+      set_candidate_owner "$key"
+    else
+      print -r -- "linear.sh: could not assign $key to $PC_TRACKER_EMAIL" >&2
+    fi
+  done
 
-  # Eligible = still open (an allow-list of state types: the workflow also has
-  # `duplicate`, which a "not completed or canceled" rule would let through),
-  # unassigned or the owner's, and carrying none of the excluded labels.
+  # Eligible = open, none of the excluded labels, unassigned or the owner's.
   # Ordered by priority, highest first; `sort_by` is stable, so items of equal
   # priority keep the tracker's order. This file is the authorisation list
   # `replay` validates against.
-  jq -r --arg me "${PC_TRACKER_EMAIL:-}" --arg ex "${PC_EXCLUDE_LABELS:-}" '
-    ($ex | split(" ") | map(select(. != ""))) as $exclude
-    | map(select(.state_type as $s | ["triage", "backlog", "unstarted", "started"] | index($s))
-          | select(.assignee == null or ($me != "" and .assignee == $me))
-          | select([.labels[] | . as $l | $exclude | index($l)] | all(. == null)))
+  jq -r --arg owner "$OWNER_ID" --arg ex "${PC_EXCLUDE_LABELS:-}" "$OPEN_NOT_EXCLUDED"'
+    map(open_not_excluded | select(.assignee_id == null or .assignee_id == $owner))
     | sort_by(if (.priority // 0) >= 1 and (.priority // 0) <= 4 then .priority else 9 end)
     | .[].key' "$run_dir/candidates.json" >"$run_dir/eligible.txt" || exit 1
 
@@ -149,9 +171,9 @@ if [[ "$verb" == "dump" ]]; then
     fi
     jq --argjson c "$comments" --argjson pn "$PRIORITY_NAME" '{
         key: .identifier, summary: .title, description: (.description // ""),
-        status: .state.name, assignee: (.assignee.name // null), labels: [.labels[]?.name],
+        status: .state.name, assignee: (.assignee.displayName // .assignee.name // null), labels: [.labels[]?.name],
         priority: ($pn[(.priority // 0) | tostring] // "None"), url,
-        parent: (.parent.identifier? // .parent // null), children: [.children[]?.identifier],
+        parent: (.parent.identifier // null), children: [.children[]?.identifier],
         updated: .updatedAt, comments: $c}' <<<"$item" >"$run_dir/issues/$key.json" \
       || { print -r -- "linear.sh: could not write the dump of $key" >&2; exit 1; }
     upd=$(jq -r '.updatedAt // empty' <<<"$item")
@@ -196,18 +218,9 @@ item_labels()   { item_json "$1" | jq -r '.labels[]?.name'; }
 # Fails, rather than printing nothing, when the item cannot be read: an empty
 # "before" would make an existing sub-issue look new.
 item_children() { item_json "$1" | jq -er 'if type == "object" then [.children[]?.identifier] | join("\n") else error("unreadable") end'; }
-comment_count() { lin issue comment list "$1" --json 2>/dev/null | jq -r 'if type == "array" then length else empty end' 2>/dev/null; }
+comment_count() { lin issue comment list "$1" --json --no-pager 2>/dev/null | jq -r 'if type == "array" then length else empty end' 2>/dev/null; }
 comment_landed() { [[ -n "$1" && -n "$2" ]] && (( $2 > $1 )); }
 
-# A member's profile URL is how Linear writes a mention: pasted bare into a
-# comment it becomes a mention that notifies. `@name` and `[name](url)` stay
-# plain text (see `linear markdown`).
-member_url() {
-  lin team members "$PC_TRACKER_TEAM" --json 2>/dev/null \
-    | jq -r --arg e "$1" 'map(select(.email == $e)) | .[0].url // empty'
-}
-
-dry() { [[ "${PAPERCUTS_DRY_JIRA:-0}" == "1" ]]; }
 
 # Agent-written text is Linear Markdown, where a member's profile URL is a
 # mention that notifies them. The only mentions a run may make are the ones
@@ -300,14 +313,16 @@ for f in "$run_dir"/jira-actions/*.jsonl; do
         if [[ -z "$hitl_label" ]]; then
           jlog "REJECT ask on $key: no exclude label configured, so nothing would stop the next run from asking again"; continue
         fi
-        owner_url=$(member_url "${PC_TRACKER_EMAIL:-}")
+        # A member's profile URL is how Linear writes a mention: pasted bare
+        # it notifies them; `@name` and `[name](url)` stay plain text.
+        owner_url=$(member_field id "$OWNER_ID" url)
         if [[ -z "$owner_url" ]]; then
           jlog "REJECT ask on $key: ${PC_TRACKER_EMAIL:-tracker.owner.tracker_email} is not a member of team $PC_TRACKER_TEAM, so the owner cannot be mentioned"; continue
         fi
         mentions=("$owner_url")
-        reporter=$(item_json "$key" | jq -r '.creator.name // empty')
-        if [[ -n "$reporter" && "$reporter" != "${PC_TRACKER_EMAIL:-}" ]]; then
-          reporter_url=$(member_url "$reporter")
+        reporter=$(item_creator_id "$key")
+        if [[ -n "$reporter" && "$reporter" != "$OWNER_ID" ]]; then
+          reporter_url=$(member_field id "$reporter" url)
           [[ -n "$reporter_url" ]] && mentions+=("$reporter_url")
         fi
         mkdir -p "$run_dir/asks"
@@ -352,15 +367,15 @@ for f in "$run_dir"/jira-actions/*.jsonl; do
       assign)
         # Only ever to the owner: an `assignee` field in the queue is ignored.
         is_eligible "$key" || { jlog "REJECT assign: '$key' not eligible"; continue; }
-        [[ -n "${PC_TRACKER_EMAIL:-}" ]] || { jlog "REJECT assign $key: tracker.owner.tracker_email is not set"; continue; }
+        [[ -n "$OWNER_ID" ]] || { jlog "REJECT assign $key: ${PC_TRACKER_EMAIL:-tracker.owner.tracker_email} is not a member of team $PC_TRACKER_TEAM"; continue; }
         worked[$key]=1
         if dry; then jlog "DRY: assign $key to $PC_TRACKER_EMAIL"; continue; fi
         if assign_owner "$key"; then
-          now=$(item_assignee "$key")
+          now=$(item_assignee_id "$key")
           jlog "OK assign $key -> $now"
           mark_applied "$id"
         else
-          jlog "FAIL assign $key (assignee is '$(item_assignee "$key" || true)', not $PC_TRACKER_EMAIL)"
+          jlog "FAIL assign $key (assignee id is '$(item_assignee_id "$key")', not the owner's $OWNER_ID)"
         fi
         ;;
 
@@ -429,6 +444,9 @@ for f in "$run_dir"/jira-actions/*.jsonl; do
         labels=()
         [[ -n "${PC_TRACKER_LABEL:-}" ]] && labels+=(--label "$PC_TRACKER_LABEL")
         [[ "$mode" != "afk" && -n "$hitl_label" ]] && labels+=(--label "$hitl_label")
+        clean_title=$(print -r -- "$title" | strip_profiles)
+        [[ "$clean_title" == "$title" ]] || jlog "STRIP profile URL(s) from the title of slice '$clean_title': an agent may not mention people" >&2
+        title="$clean_title"
         post_file=$(postable_body "$body_file" "slice '$title'")
         if dry; then
           jlog "DRY: create sub-issue of $relates '$title' from $post_file ($mode)"

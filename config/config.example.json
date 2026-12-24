@@ -30,7 +30,7 @@
       "github_user": "your-github-handle",
       "tracker_account_id": "000000:00000000-0000-0000-0000-000000000000",
       "$tracker_account_id": "Jira only, needed by the ask action to mention you. Your Atlassian account id (profile URL, or acli jira workitem view on an issue assigned to you).",
-      "$linear": "Linear identifies people by email: only tracker_email is used, to filter, to assign and to find your profile URL for mentions. You must be a member of scope.team."
+      "$tracker_email": "With kind linear, the only owner field used: the adapter finds you by this email in scope.team's member list and compares people by user id from there. You must be a member of that team."
     },
     "exclude_labels": [
       "hitl"
