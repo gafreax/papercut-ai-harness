@@ -128,8 +128,13 @@ states <TEAM>` lists them; a double space in a name matters).
 
 - Eligible: an open state type (triage, backlog, unstarted, started — so
   completed, canceled and duplicate are out), unassigned or the owner's, none
-  of `exclude_labels`. The dump assigns nothing: unlike `jira.sh`, it never
-  writes.
+  of `exclude_labels`. As in `jira.sh`, the dump assigns the unassigned ones
+  among them to the owner (confirmed by reading back; a failed assign leaves
+  the item unassigned and eligible). In dry mode it only pretends.
+- Agent-written bodies (comments, `ask` questions, slice descriptions) are
+  Markdown, where a member's profile URL notifies that member: the adapter
+  strips every `linear.app/<workspace>/profiles/…` URL from them and logs it.
+  The only mentions left are the ones `ask` adds itself.
 - `create-slice` makes a sub-issue of `relates_to` (required) in the same team,
   with `scope.label`; mode `hitl`, the default, also gets the first
   `exclude_labels` entry. Its creation is confirmed by the new child appearing

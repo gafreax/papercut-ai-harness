@@ -168,7 +168,8 @@ make_db() { # <sandbox>
     issue XYZ-1  1 backlog   ""      papercut XYZ
     issue ABC-10 4 unstarted ""      papercut
     # Enough low-priority items to push the total past the CLI's default of 50.
-    for i in {100..154}; do issue ABC-$i 4 backlog "" papercut; done
+    # Already the owner's, so the dump has nothing to assign among them.
+    for i in {100..154}; do issue ABC-$i 4 backlog "$OWNER" papercut; done
   } | jq -s --arg ou "$OWNER_URL" --arg xu "$OTHER_URL" '{
     seq: 0,
     issues: (map(
@@ -235,14 +236,35 @@ run_suite() { # <linear.sh to test>
     "Owner:First, resolved thread|Other:Second, answered|unknown:From an integration" \
     "$(jq -r '.comments | map("\(.author):\(.body)") | join("|")' "$run/issues/ABC-1.json")"
   check "comments carry created" "2026-12-01T10:00:00.000Z" "$(jq -r '.comments[0].created' "$run/issues/ABC-1.json")"
-  check "updated.tsv verbatim" "ABC-1"$'\t'"2026-12-20T09:00:00.000Z" "$(grep '^ABC-1	' "$run/updated.tsv")"
+  check "updated.tsv verbatim, read after the dump's own assign" "ABC-1"$'\t'"$(field "$sb" ABC-1 .updatedAt)" "$(grep '^ABC-1	' "$run/updated.tsv")"
+  check "updated.tsv verbatim for an untouched item" "ABC-2"$'\t'"2026-12-20T09:00:00.000Z" "$(grep '^ABC-2	' "$run/updated.tsv")"
   check "an issue file per eligible key" 59 "$(ls "$run/issues" | wc -l | tr -d ' ')"
-  check "dump writes nothing to the tracker" 0 "$(writes)"
+  check "unassigned eligible items are assigned to the owner" "$OWNER $OWNER $OWNER" \
+    "$(jq -r '[.issues[] | select(.identifier == ("ABC-1", "ABC-3", "ABC-10")) | .assignee.name] | join(" ")' "$sb/db.json")"
+  check "excluded, closed and others' items are not assigned" "$OTHER null null null" \
+    "$(jq -r '[.issues[] | select(.identifier == ("ABC-5", "ABC-6", "ABC-8", "ABC-4")) | .assignee.name // "null"] | join(" ")' "$sb/db.json")"
+  check "one assign per unassigned eligible item, nothing else written" 3 "$(writes)"
+  check "candidates show the new owner" "$OWNER" "$(jq -r '.[] | select(.key == "ABC-1") | .assignee' "$run/candidates.json")"
 
   print -r -- "dump: scope.parent narrows to that issue's sub-issues"
   jq '(.issues[] | select(.identifier == "ABC-3" or .identifier == "ABC-10")).parent = "ABC-1"' "$sb/db.json" >"$sb/db.tmp" && mv "$sb/db.tmp" "$sb/db.json"
   PC_TRACKER_PARENT=ABC-1 dump "$sb/run-parent"
   check "only the parent's children" "ABC-10 ABC-3" "$(tr '\n' ' ' <"$sb/run-parent/eligible.txt" | sed 's/ $//')"
+
+  print -r -- "dump: an assign that does not land"
+  make_db "$sb"; touch "$sb/noop"
+  zsh "$adapter" dump "$sb/run-noop" >/dev/null 2>"$sb/noop.err"; check "dump still exits 0" 0 $?
+  rm "$sb/noop"
+  check "the failure is reported" 1 "$(count 'could not assign ABC-1 ' "$sb/noop.err")"
+  check "candidates keep it unassigned" null "$(jq -r '.[] | select(.key == "ABC-1") | .assignee' "$sb/run-noop/candidates.json")"
+  check "it stays eligible, as in jira.sh" 1 "$(count '^ABC-1$' "$sb/run-noop/eligible.txt")"
+
+  print -r -- "dump: dry mode assigns nothing"
+  make_db "$sb"; before=$(writes)
+  PAPERCUTS_DRY_JIRA=1 dump "$sb/run-dry"
+  check "dry dump writes nothing" "$before" "$(writes)"
+  check "dry dump shows the item as the owner's" "$OWNER" "$(jq -r '.[] | select(.key == "ABC-1") | .assignee' "$sb/run-dry/candidates.json")"
+  check "and the tracker still has it unassigned" null "$(field "$sb" ABC-1 '.assignee.name // "null"')"
 
   print -r -- "dump: fails loudly"
   touch "$sb/fail_read"; dump "$sb/run-fail"; check "CLI failure aborts the dump" 1 $(( $? != 0 )); rm "$sb/fail_read"
@@ -250,7 +272,9 @@ run_suite() { # <linear.sh to test>
   touch "$sb/fail_comments"; dump "$sb/run-nocomments"; check "unreadable comments abort the dump" 1 $(( $? != 0 )); rm "$sb/fail_comments"
   PC_TRACKER_TEAM="" dump "$sb/run-noteam"; check "no team configured aborts the dump" 1 $(( $? != 0 ))
 
-  # From here on the replay works on a small, known authorisation list.
+  # From here on the replay works on a fresh tracker and a small, known
+  # authorisation list.
+  make_db "$sb"
   print -rl -- ABC-1 ABC-2 ABC-3 >"$run/eligible.txt"
   mkdir -p "$run/jira-actions" "$run/comments" "$run/slices"
   q="$run/jira-actions"
@@ -281,25 +305,34 @@ run_suite() { # <linear.sh to test>
     print -r -- '{"action":"close","key":"ABC-1"}'
     print -r -- 'not json'
   } >"$q/bad.jsonl"
+  before=$(writes)
   replay
-  check "nothing invalid reached the tracker" 0 "$(writes)"
+  check "nothing invalid reached the tracker" "$before" "$(writes)"
   check "every invalid line rejected" 21 "$(logged REJECT)"
   check "the PR checks ran for the well-formed URLs only" 2 "$(count '^gh ' "$sb/calls")"
   rm "$q/bad.jsonl"; : >"$run/jira-actions.log"
 
   print -r -- "replay: valid actions land and are confirmed"
   print -r -- "morning" >"$run/comments/ABC-1.md"
-  print -r -- "slice body" >"$run/slices/s1.md"
+  print -r -- "slice body https://linear.app/acme/profiles/other end" >"$run/slices/s1.md"
+  print -r -- "ping https://linear.app/acme/profiles/other?x=1 and linear.app/other-ws/profiles/bob/activity ok" >"$run/comments/ABC-2.md"
   {
     print -r -- '{"action":"comment","key":"ABC-1","body_file":"'$run'/comments/ABC-1.md"}'
+    print -r -- '{"action":"comment","key":"ABC-2","body_file":"'$run'/comments/ABC-2.md"}'
     print -r -- '{"action":"assign","key":"ABC-2","assignee":"other@example.com"}'
     print -r -- '{"action":"transition","key":"ABC-2","status":"To  Review","pr":"https://github.com/org/repo/pull/42"}'
-    print -r -- '{"action":"ask","key":"ABC-3","questions":["Which tables?","Sticky header?"]}'
+    print -r -- '{"action":"ask","key":"ABC-3","questions":["Which tables?","Sticky header?","Ask https://linear.app/elsewhere/profiles/eve please"]}'
     print -r -- '{"action":"create-slice","title":"Piece one","body_file":"'$run'/slices/s1.md","mode":"afk","relates_to":"ABC-1"}'
     print -r -- '{"action":"create-slice","title":"Piece two","body_file":"'$run'/slices/s1.md","mode":"hitl","relates_to":"ABC-1"}'
   } >"$q/ok.jsonl"
   replay
   check "comment posted" "morning" "$(field "$sb" ABC-1 '.comments[-1].body')"
+  check "profile URLs stripped from an agent comment" "ping  and  ok" "$(field "$sb" ABC-2 '.comments[-1].body')"
+  check "profile URL stripped from an agent question" 0 "$(field "$sb" ABC-3 '.comments[-1].body' | grep -c 'elsewhere/profiles')"
+  check "the question itself is kept" 1 "$(field "$sb" ABC-3 '.comments[-1].body' | grep -c '^3\. Ask  please$')"
+  check "profile URL stripped from a slice body" "slice body  end" \
+    "$(jq -r '.issues[] | select(.title == "Piece one") | .description' "$sb/db.json")"
+  check "every strip logged (both slices share a body)" 4 "$(logged 'STRIP profile')"
   check "assign goes to the owner, whatever the queue says" "$OWNER" "$(field "$sb" ABC-2 '.assignee.name')"
   check "transition to a two-space status" "To  Review" "$(field "$sb" ABC-2 '.state.name')"
   check "ask mentions the owner by profile URL" 1 "$(field "$sb" ABC-3 '.comments[-1].body' | grep -cF "$OWNER_URL")"
@@ -312,7 +345,7 @@ run_suite() { # <linear.sh to test>
   check "hitl slice also carries the hitl label" "papercut,hitl" \
     "$(jq -r '.issues[] | select(.title == "Piece two") | [.labels[].name] | join(",")' "$sb/db.json")"
   check "slices skip the team's default template" 2 "$(grep -c '^issue create .*--no-use-default-template' "$sb/calls")"
-  check "every valid action logged OK" 6 "$(logged '] OK (comment|assign|transition|ask|create-slice) ')"
+  check "every valid action logged OK" 7 "$(logged '] OK (comment|assign|transition|ask|create-slice) ')"
   check "comment-only key parked with the value after the write" "$(field "$sb" ABC-1 .updatedAt)" \
     "$(awk -F'\t' '$1 == "ABC-1" { print $2 }' "$run/parked.tsv")"
   check "ask-only key parked too" 1 "$(grep -c '^ABC-3	' "$run/parked.tsv")"
@@ -322,7 +355,7 @@ run_suite() { # <linear.sh to test>
   before=$(writes)
   replay
   check "second replay writes nothing" "$before" "$(writes)"
-  check "second replay skips all six" 6 "$(logged SKIP)"
+  check "second replay skips all seven" 7 "$(logged SKIP)"
   check "parked again after a skipped comment" 1 "$(grep -c '^ABC-1	' "$run/parked.tsv")"
   print -r -- "rewritten" >"$run/comments/ABC-1.md"
   replay
@@ -379,6 +412,9 @@ typeset -A mutants=(
   "status read-back"     's/^landed() .*/landed() { return 0; }/'
   "comment read-back"    's/^comment_landed() .*/comment_landed() { return 0; }/'
   "body file in run dir" 's/^inside_run_dir() .*/inside_run_dir() { [[ -f "$1" ]]; }/'
+  "dump assign"          's/^assign_owner() .*/assign_owner() { return 0; }/'
+  "assign read-back"     's/^assign_owner() .*/assign_owner() { lin issue update "$1" --assignee "$PC_TRACKER_EMAIL" >\/dev\/null 2>\&1; }/'
+  "profile URL strip"    's/^strip_profiles() .*/strip_profiles() { cat; }/'
   "PR URL anchoring"     's/^pr_url_ok() .*/pr_url_ok() { [[ "$1" == https:\/\/github.com\/"$PC_REPO"\/pull\/* ]]; }/'
 )
 mutant_ok=1

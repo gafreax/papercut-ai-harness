@@ -50,6 +50,12 @@ item_comments() {
            created: .createdAt, body: (.body // "")})'
 }
 
+item_assignee() { item_json "$1" | jq -r '.assignee.name // empty'; }
+landed() { [[ -n "$2" && "$1" == "$2" ]]; }
+# Assign to the owner and say whether it landed, read back: the exit code is
+# not evidence (see replay). Used by the dump and by the `assign` verb.
+assign_owner() { lin issue update "$1" --assignee "$PC_TRACKER_EMAIL" >/dev/null 2>&1; landed "$PC_TRACKER_EMAIL" "$(item_assignee "$1")"; }
+
 # Linear priority: 0 none, 1 urgent … 4 low. Names for the agents, ranks for
 # the order of eligible.txt; none sorts after low.
 PRIORITY_NAME='{"0":"None","1":"Urgent","2":"High","3":"Medium","4":"Low"}'
@@ -84,6 +90,35 @@ if [[ "$verb" == "dump" ]]; then
         | {key: .identifier, summary: .title, status: .state.name, state_type: .state.type,
            assignee: (.assignee.name // null), labels: [.labels[]?.name], url, priority})' \
     <<<"$raw" >"$run_dir/candidates.json" || exit 1
+
+  # Unassigned items in scope are the owner's to take, as in the Jira adapter:
+  # assign them now, so the board says who owns them before any run picks one
+  # up. Only items that are otherwise eligible (open, no excluded label);
+  # items assigned to someone else are never touched. A failed assign leaves
+  # the item unassigned, and still eligible, as in jira.sh.
+  set_candidate_owner() {
+    jq --arg k "$1" --arg me "$PC_TRACKER_EMAIL" 'map(if .key == $k then .assignee = $me else . end)' \
+      "$run_dir/candidates.json" >"$run_dir/candidates.json.tmp" && mv "$run_dir/candidates.json.tmp" "$run_dir/candidates.json"
+  }
+  if [[ -n "${PC_TRACKER_EMAIL:-}" ]]; then
+    for key in $(jq -r --arg ex "${PC_EXCLUDE_LABELS:-}" '
+        ($ex | split(" ") | map(select(. != ""))) as $exclude
+        | .[] | select(.assignee == null)
+        | select(.state_type as $s | ["triage", "backlog", "unstarted", "started"] | index($s))
+        | select([.labels[] | . as $l | $exclude | index($l)] | all(. == null)) | .key' "$run_dir/candidates.json"); do
+      # A rehearsal writes nothing to the tracker, this included; the item
+      # still counts as assigned so it sees the same candidates a real run would.
+      if [[ "${PAPERCUTS_DRY_JIRA:-0}" == "1" ]]; then
+        print -r -- "dry: would assign $key to $PC_TRACKER_EMAIL (unassigned)"
+        set_candidate_owner "$key"
+      elif assign_owner "$key"; then
+        print -r -- "assigned $key to $PC_TRACKER_EMAIL (was unassigned)"
+        set_candidate_owner "$key"
+      else
+        print -r -- "linear.sh: could not assign $key to $PC_TRACKER_EMAIL" >&2
+      fi
+    done
+  fi
 
   # Eligible = still open (an allow-list of state types: the workflow also has
   # `duplicate`, which a "not completed or canceled" rule would let through),
@@ -157,13 +192,11 @@ pr_url_ok() { [[ "$1" =~ ^https://github\.com/"$PC_REPO"/pull/[0-9]+$ ]]; }
 # (The README tells how two other tracker CLIs print a failure and exit 0.)
 # ---------------------------------------------------------------------------
 item_status()   { item_json "$1" | jq -r '.state.name // empty'; }
-item_assignee() { item_json "$1" | jq -r '.assignee.name // empty'; }
 item_labels()   { item_json "$1" | jq -r '.labels[]?.name'; }
 # Fails, rather than printing nothing, when the item cannot be read: an empty
 # "before" would make an existing sub-issue look new.
 item_children() { item_json "$1" | jq -er 'if type == "object" then [.children[]?.identifier] | join("\n") else error("unreadable") end'; }
 comment_count() { lin issue comment list "$1" --json 2>/dev/null | jq -r 'if type == "array" then length else empty end' 2>/dev/null; }
-landed() { [[ -n "$2" && "$1" == "$2" ]]; }
 comment_landed() { [[ -n "$1" && -n "$2" ]] && (( $2 > $1 )); }
 
 # A member's profile URL is how Linear writes a mention: pasted bare into a
@@ -175,6 +208,20 @@ member_url() {
 }
 
 dry() { [[ "${PAPERCUTS_DRY_JIRA:-0}" == "1" ]]; }
+
+# Agent-written text is Linear Markdown, where a member's profile URL is a
+# mention that notifies them. The only mentions a run may make are the ones
+# `ask` adds itself (owner, reporter): drop every profile URL, of any
+# workspace, with whatever path or query follows, from what the agents wrote.
+strip_profiles() { sed -E 's#(https?://)?(www\.)?linear\.app/[^/[:space:]]+/profiles/[^[:space:]]*##g'; }
+# <body file> <what>: prints the path of the copy to post, logging a strip.
+postable_body() {
+  local out="$run_dir/posted/$(shasum -a 256 <"$1" | cut -c1-16).md"
+  mkdir -p "$run_dir/posted"
+  strip_profiles <"$1" >"$out"
+  cmp -s "$1" "$out" || jlog "STRIP profile URL(s) from $2: an agent may not mention people" >&2
+  print -r -- "$out"
+}
 
 # ---------------------------------------------------------------------------
 # A replay must be repeatable: `--replay-only` re-runs a directory whose queue
@@ -225,9 +272,10 @@ for f in "$run_dir"/jira-actions/*.jsonl; do
         body_file=$(jq -r '.body_file // empty' <<<"$line")
         is_eligible "$key" || { jlog "REJECT comment: '$key' not eligible"; continue; }
         inside_run_dir "$body_file" || { jlog "REJECT comment on $key: body_file outside the run dir or missing"; continue; }
-        if dry; then jlog "DRY: comment $key from $body_file"; continue; fi
+        post_file=$(postable_body "$body_file" "comment on $key")
+        if dry; then jlog "DRY: comment $key from $post_file"; continue; fi
         before=$(comment_count "$key")
-        lin issue comment add "$key" --body-file "$body_file" --yes >/dev/null 2>&1
+        lin issue comment add "$key" --body-file "$post_file" --yes >/dev/null 2>&1
         after=$(comment_count "$key")
         if comment_landed "$before" "$after"; then
           jlog "OK comment $key (comments $before -> $after)"
@@ -267,10 +315,14 @@ for f in "$run_dir"/jira-actions/*.jsonl; do
         {
           print -r -- "${(j: :)mentions} questions before an agent can pick this up. Labelled $hitl_label, so the daily paper-cut run skips it until they are answered:"
           print
-          jq -r '.questions | to_entries[] | "\(.key + 1). \(.value | gsub("\n"; " "))"' <<<"$line"
+          jq -r '.questions | to_entries[] | "\(.key + 1). \(.value | gsub("\n"; " "))"' <<<"$line" >"$body_file.q"
+          strip_profiles <"$body_file.q"
           print
           print -r -- "Once answered, remove the $hitl_label label: the next run will pick it up or split it into smaller issues."
         } >"$body_file"
+        strip_profiles <"$body_file.q" | cmp -s - "$body_file.q" \
+          || jlog "STRIP profile URL(s) from the questions on $key: an agent may not mention people" >&2
+        rm -f "$body_file.q"
 
         if dry; then
           jlog "DRY: ask $key — comment mentioning ${#mentions} member(s), then label $hitl_label"
@@ -303,13 +355,12 @@ for f in "$run_dir"/jira-actions/*.jsonl; do
         [[ -n "${PC_TRACKER_EMAIL:-}" ]] || { jlog "REJECT assign $key: tracker.owner.tracker_email is not set"; continue; }
         worked[$key]=1
         if dry; then jlog "DRY: assign $key to $PC_TRACKER_EMAIL"; continue; fi
-        lin issue update "$key" --assignee "$PC_TRACKER_EMAIL" >/dev/null 2>&1
-        now=$(item_assignee "$key")
-        if landed "$PC_TRACKER_EMAIL" "$now"; then
+        if assign_owner "$key"; then
+          now=$(item_assignee "$key")
           jlog "OK assign $key -> $now"
           mark_applied "$id"
         else
-          jlog "FAIL assign $key (assignee is '${now:-none}', not $PC_TRACKER_EMAIL)"
+          jlog "FAIL assign $key (assignee is '$(item_assignee "$key" || true)', not $PC_TRACKER_EMAIL)"
         fi
         ;;
 
@@ -378,15 +429,16 @@ for f in "$run_dir"/jira-actions/*.jsonl; do
         labels=()
         [[ -n "${PC_TRACKER_LABEL:-}" ]] && labels+=(--label "$PC_TRACKER_LABEL")
         [[ "$mode" != "afk" && -n "$hitl_label" ]] && labels+=(--label "$hitl_label")
+        post_file=$(postable_body "$body_file" "slice '$title'")
         if dry; then
-          jlog "DRY: create sub-issue of $relates '$title' from $body_file ($mode)"
+          jlog "DRY: create sub-issue of $relates '$title' from $post_file ($mode)"
           continue
         fi
         if ! before=$(item_children "$relates"); then
           jlog "FAIL create-slice ($title): cannot read the sub-issues of $relates, so a new one could not be confirmed"; continue
         fi
         lin issue create --team "$PC_TRACKER_TEAM" --parent "$relates" --title "$title" \
-          --description-file "$body_file" $labels --no-use-default-template --yes >/dev/null 2>&1
+          --description-file "$post_file" $labels --no-use-default-template --yes >/dev/null 2>&1
         if ! after=$(item_children "$relates"); then
           jlog "FAIL create-slice ($title): cannot read the sub-issues of $relates after creating; check it by hand"; continue
         fi
