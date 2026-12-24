@@ -214,7 +214,13 @@ fi
 
 # The tracker CLI is required too, but only the adapter knows its name.
 required=(claude git gh jq)
-[[ "$TRACKER_KIND" == "jira" ]] && required+=(thomctl acli)
+case "$TRACKER_KIND" in
+  jira)   required+=(thomctl acli); tracker_auth_check="acli jira auth status" ;;
+  # Through the adapter, so the check runs where and how the adapter runs
+  # the CLI (never with a .env from the current directory).
+  linear) required+=(linear);       tracker_auth_check="zsh $HARNESS_DIR/trackers/linear.sh auth-check" ;;
+  *)      tracker_auth_check="" ;;
+esac
 for bin in $required; do
   if ! command -v "$bin" >/dev/null 2>&1; then
     log "       PATH was: $PATH"
@@ -231,11 +237,17 @@ tracker_cwd="$(cfg '.tracker.cwd')"
 export PC_TRACKER_CWD="${tracker_cwd:+$(expand "$tracker_cwd")}"
 export PC_TRACKER_PARENT="$(cfg '.tracker.scope.parent')"
 export PC_TRACKER_LABEL="$(cfg '.tracker.scope.label')"
+# Linear scopes by team as well as by label or parent; other trackers ignore it.
+export PC_TRACKER_TEAM="$(cfg '.tracker.scope.team')"
+# Linear only: the CLI version the adapter accepts (unset: a warning).
+export PC_LINEAR_VERSION="$(cfg '.tracker.linear_version')"
 export PC_TRACKER_USER="$(cfg '.tracker.owner.tracker_user')"
 export PC_TRACKER_EMAIL="$(cfg '.tracker.owner.tracker_email')"
 # Needed only by `ask`: a mention is addressed by account id, not by name.
 export PC_TRACKER_ACCOUNT_ID="$(cfg '.tracker.owner.tracker_account_id')"
 export PC_EXCLUDE_LABELS="$(cfg_arr '.tracker.exclude_labels' | tr '\n' ' ')"
+# The same list as a JSON array, for trackers whose labels can contain spaces.
+export PC_EXCLUDE_LABELS_JSON="$(jq -c '.tracker.exclude_labels // []' "$CONFIG")"
 # The only two statuses the broker may move an item to. `in_progress_status` is
 # the older single-status spelling, still honoured so an existing config works.
 export PC_STATUS_IN_PROGRESS="$(cfg '.tracker.statuses.in_progress // .tracker.in_progress_status')"
@@ -307,9 +319,16 @@ git ls-remote --heads origin 2>/dev/null | awk '{print $2}' | sort >"$RUN_DIR/re
 # The agents are sandboxed and the tracker CLIs authenticate from the keyring,
 # which the sandbox blocks. So everything they need to READ is dumped here;
 # everything they want to WRITE goes through the broker at the bottom.
-if ! zsh "$TRACKER" dump "$RUN_DIR" >>"$LOG" 2>&1; then
-  abort "tracker dump failed — is the CLI still authenticated? ('acli jira auth status')"
-fi
+# An adapter may say why it failed: 4 = the login was rejected, 5 = the
+# tracker was unreachable or rate limited. Anything else keeps the old hint.
+zsh "$TRACKER" dump "$RUN_DIR" >>"$LOG" 2>&1
+dump_rc=$?
+case "$dump_rc" in
+  0) ;;
+  4) abort "tracker dump failed — the tracker rejected the login${tracker_auth_check:+ ('$tracker_auth_check')}" ;;
+  5) abort "tracker dump failed — the tracker was unreachable or rate limited the request; nothing to renew, try again later (details in $LOG)" ;;
+  *) abort "tracker dump failed — is the CLI still authenticated?${tracker_auth_check:+ ('$tracker_auth_check')}" ;;
+esac
 
 # Before anything reads eligible.txt: it is both the agents' whole world and
 # the broker's authorisation list, so an item held out here can be neither

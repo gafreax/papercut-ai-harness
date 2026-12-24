@@ -101,15 +101,79 @@ adapter creates each piece under the configured scope and links it back.
 posts the questions as one comment that mentions the owner and, when it is
 someone else, the reporter, then adds the first `exclude_labels` entry (the
 `hitl` label) so later runs skip the item until a human removes it. Mentions
-need the owner's account id: `tracker.owner.tracker_account_id` in Jira.
+need the owner's account id: `tracker.owner.tracker_account_id` in Jira. Linear
+needs no id: a mention is the member's profile URL, which the adapter looks up
+by `tracker.owner.tracker_email` in the team's member list.
 
 ## Status
 
 | Adapter | State |
 |---|---|
 | `jira.sh` | working — Jira via `thomctl` (PRD/sub-issue verbs) and `acli` (assign/transition) |
+| `linear.sh` | working — Linear via the `linear` CLI (schpet/linear-cli 4.x); tested against a stub, see below |
 | `trello.sh` | skeleton — verbs stubbed, mapping notes inside |
 | `github-issues.sh` | skeleton — verbs stubbed, mapping notes inside |
 
 The two skeletons exist to keep the seam honest: if the contract only ever had
 one implementation, it would quietly grow Jira-shaped assumptions.
+
+### Linear
+
+Set `tracker.kind` to `"linear"` and `tracker.scope.team` to the team key
+(`ABC`). The scope is that team plus `scope.label`, `scope.parent` (its
+sub-issues), or both; team and labels match without case, as in Linear. The
+owner is `tracker.owner.tracker_email`, looked up in the team's member list
+and compared by user id from there; `tracker_user` and `tracker_account_id`
+are not used. Status names are the team's workflow state names, verbatim
+(`linear team states <TEAM>` lists them; a double space in a name matters).
+
+- The CLI never runs in the checkout: it loads `.env` and `.linear.toml` from
+  its working directory, and a `.env` there can point it, API key included,
+  at another host. It runs from an empty directory under
+  `~/.local/state/papercuts/`, with `.env` loading off and an environment
+  rebuilt from scratch; `gh` likewise, keeping only its own token. The
+  adapter refuses to start if a `.env`, `.linear.toml`, `linear.toml` or
+  `.git` or `.jj` could configure the CLI there. `linear.sh auth-check` checks the
+  login the same way: use it in the preflight check and nowhere call
+  `linear` directly.
+- The CLI version is pinned: set `tracker.linear_version` to the exact
+  `linear --version`, and run `brew pin linear` so Homebrew does not upgrade
+  it behind your back. Any other version stops the adapter; unset only warns.
+- Every failed CLI call is logged as one `ERROR system=… verb=… key=… exit=…
+  category=… stderr=…` line, using the exit codes `linear --help` documents
+  (4 login rejected, 5 unreachable or rate limited, …), and FAIL/REJECT lines
+  quote it. `dump` exits 4 or 5 in those two cases, so the runner's hint names
+  the real cause.
+- Eligible: an open state type (triage, backlog, unstarted, started — so
+  completed, canceled and duplicate are out), unassigned or the owner's, none
+  of `exclude_labels` (passed as `PC_EXCLUDE_LABELS_JSON`, since a Linear
+  label can contain spaces). As in `jira.sh`, the dump assigns the unassigned
+  ones to the owner, after a fresh read confirms nobody took them meanwhile.
+  It aborts if the CLI's JSON lacks a state type, team key or assignee id.
+- `updated.tsv` and `parked.tsv` hold an item's last activity: the later of
+  `updatedAt` and its newest comment, because a comment does not change
+  `updatedAt` in Linear and a human reply must unpark the item.
+- Agent-written text (comments, `ask` questions, slice titles and bodies) is
+  posted without the Linear profile links and `<user id=…>` tags in it: in
+  Linear Markdown either one notifies the person. A link counts when, once
+  percent-escapes and HTML entities are decoded, its host is `linear.app` and
+  a path segment is exactly `profiles`; an issue whose slug contains
+  "profiles", or code such as `<User[]>`, is left alone. What was stripped is
+  logged. The only mentions are the ones `ask` adds itself.
+- `create-slice` needs `relates_to`. With `scope.parent` the slice is a
+  sub-issue of that parent, related to `relates_to`; with a label scope only,
+  a sub-issue of `relates_to`. It carries `scope.label`; mode `hitl`, the
+  default, also gets the first `exclude_labels` entry. The CLI prints no key,
+  so creation is confirmed by the parent's new child.
+- A comment is confirmed by finding its text among the new comments, not by a
+  count. Every write is preceded by a read: if the item cannot be read,
+  nothing is written. When the write reported success but its read-back
+  fails, the action is `UNKNOWN`: recorded in `jira-actions.unknown` and
+  held from automatic retry until a human has checked the item and deleted
+  the line. A failed assign or transition stays a retryable FAIL; a
+  comment, `ask` or slice is not safe to repeat, so when its read-back fails
+  it is `UNKNOWN` even if the write itself reported an error.
+- `ask` adds the label with `--add-label`, never `--label`, which replaces the
+  whole set.
+- `tests/linear-adapter.sh` covers the contract against `linear` and `gh`
+  stubs, with one mutant per guard.

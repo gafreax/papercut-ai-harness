@@ -25,8 +25,12 @@ Ask only for what you cannot detect. Detect the rest and confirm it.
   (`git worktree list`) and at recent branches (`git branch -r --sort=-committerdate`)
   before proposing a pattern: match the project's habit, don't invent one.
 
-**Tracker** — `jira`, `trello`, `github-issues`, or something new.
-- Only `jira` is implemented; the others are skeletons in `trackers/`. If the
+**Tracker** — `jira`, `linear`, `trello`, `github-issues`, or something new.
+- `jira` and `linear` are implemented; the others are skeletons in `trackers/`.
+  Linear also needs `tracker.scope.team` (the team key) and uses only
+  `tracker.owner.tracker_email` for the owner; set `tracker.linear_version`
+  to the installed `linear --version` and run `brew pin linear`, and use
+  `trackers/linear.sh auth-check` as the preflight test. If the
   user needs one of those, say plainly that it must be written first, and offer
   to write it against the contract in `trackers/README.md`.
 - What to mine: a parent/epic key, a label, or both. Ask which, then **verify it
