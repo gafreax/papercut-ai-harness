@@ -335,6 +335,45 @@ run_suite() { # <linear.sh to test>
   check "the PR checks ran for the well-formed URLs only" 2 "$(count '^gh ' "$sb/calls")"
   rm "$q/bad.jsonl"; : >"$run/jira-actions.log"
 
+  print -r -- "replay: hostile body files are refused without being read"
+  # A replay that reads a FIFO blocks forever: run it with a deadline, and
+  # open the FIFOs for writing afterwards so a stuck reader is released.
+  replay_bounded() {
+    zsh "$adapter" replay "$run" >/dev/null 2>&1 &
+    local pid=$! i
+    for i in {1..150}; do
+      kill -0 $pid 2>/dev/null || { wait $pid; return $?; }
+      sleep 0.2
+    done
+    kill $pid 2>/dev/null
+    for f in "$run/comments/pipe" "$sb/elsewhere/pipe"; do [[ -p "$f" ]] && { exec 3<>"$f"; exec 3>&-; }; done
+    return 124
+  }
+  mkdir -p "$sb/elsewhere/inner"
+  print -r -- "secret" >"$sb/elsewhere/secret"
+  mkfifo "$run/comments/pipe" "$sb/elsewhere/pipe"
+  ln -s "$sb/elsewhere/inner" "$run/comments/d"
+  ln "$sb/elsewhere/secret" "$run/comments/hardlink.md"
+  ln -s "$sb/elsewhere/secret" "$run/comments/symlink.md"
+  head -c 70000 /dev/zero | tr '\0' a >"$run/comments/big.md"
+  {
+    print -r -- '{"action":"comment","key":"ABC-1","body_file":"'$run'/comments/pipe"}'
+    print -r -- '{"action":"comment","key":"ABC-1","body_file":"'$run'/comments/d/../pipe"}'
+    print -r -- '{"action":"comment","key":"ABC-1","body_file":"'$run'/comments/hardlink.md"}'
+    print -r -- '{"action":"comment","key":"ABC-1","body_file":"'$run'/comments/symlink.md"}'
+    print -r -- '{"action":"create-slice","title":"Big","body_file":"'$run'/comments/big.md","mode":"afk","relates_to":"ABC-1"}'
+  } >"$q/hostile.jsonl"
+  before=$(writes)
+  replay_bounded; check "the replay finishes (no FIFO read)" 0 $?
+  check "nothing hostile reached the tracker" "$before" "$(writes)"
+  check "a FIFO in the run dir is refused" 1 "$(logged 'comments/pipe.*not a regular file')"
+  check "a FIFO behind a symlinked dir is refused, raw and resolved path named" 1 \
+    "$(logged "body_file '$run/comments/d/../pipe' \\(resolved '${sb:P}/elsewhere/pipe'\\) rejected: outside the run dir")"
+  check "a hard link is refused" 1 "$(logged 'hardlink.md.*hard links')"
+  check "a symlink out of the run dir is refused" 1 "$(logged 'symlink.md.*outside the run dir')"
+  check "an oversized body is refused" 1 "$(logged 'big.md.*larger than')"
+  rm "$q/hostile.jsonl"; : >"$run/jira-actions.log"
+
   print -r -- "replay: valid actions land and are confirmed"
   print -r -- "morning" >"$run/comments/ABC-1.md"
   print -r -- "slice body https://linear.app/acme/profiles/other end" >"$run/slices/s1.md"
@@ -421,6 +460,28 @@ run_suite() { # <linear.sh to test>
   check "dry: every action logged as DRY (the PR check too)" 6 "$(logged 'DRY')"
   check "dry: nothing parked" 0 "$(grep -c . "$run/parked.tsv")"
 
+  print -r -- "replay: never writes through a symlinked directory of its own"
+  rm "$q/dry.jsonl"; : >"$run/jira-actions.log"
+  rm -rf "$run/posted" "$run/asks"
+  ln -s "$sb/elsewhere/inner" "$run/posted"; ln -s "$sb/elsewhere/inner" "$run/asks"
+  print -r -- "fresh" >"$run/comments/fresh.md"
+  { print -r -- '{"action":"comment","key":"ABC-1","body_file":"'$run'/comments/fresh.md"}'
+    print -r -- '{"action":"ask","key":"ABC-2","questions":["Through a link?"]}'; } >"$q/links.jsonl"
+  before=$(writes)
+  unset PAPERCUTS_DRY_JIRA; replay
+  check "nothing written outside the run dir" 0 "$(ls "$sb/elsewhere/inner" | wc -l | tr -d ' ')"
+  check "nothing posted" "$before" "$(writes)"
+  check "both reported FAIL" 2 "$(logged 'FAIL (comment|ask) ABC-[12]: cannot write')"
+
+  print -r -- "replay: refuses to start on a planted log, ledger or parked file"
+  run2="$sb/run2"; mkdir -p "$run2"; cp "$run/eligible.txt" "$run2/"
+  ln -s "$sb/elsewhere/log" "$run2/jira-actions.log"
+  zsh "$adapter" replay "$run2" >/dev/null 2>&1; check "replay aborts" 1 $(( $? != 0 ))
+  check "the symlink target was not created" 0 "$(ls "$sb/elsewhere" | grep -c '^log$')"
+  rm "$run2/jira-actions.log"; ln "$sb/elsewhere/secret" "$run2/parked.tsv"
+  zsh "$adapter" replay "$run2" >/dev/null 2>&1; check "a hard-linked parked.tsv aborts too" 1 $(( $? != 0 ))
+  check "and is not truncated" "secret" "$(<"$sb/elsewhere/secret")"
+
   rm -rf "$sb"
 }
 
@@ -435,7 +496,12 @@ typeset -A mutants=(
   "status allow-list"    's/^status_allowed() .*/status_allowed() { return 0; }/'
   "status read-back"     's/^landed() .*/landed() { return 0; }/'
   "comment read-back"    's/^comment_landed() .*/comment_landed() { return 0; }/'
-  "body file in run dir" 's/^inside_run_dir() .*/inside_run_dir() { [[ -f "$1" ]]; }/'
+  "body: run-dir prefix"   '/# guard:prefix$/d'
+  "body: regular file"     '/# guard:regular$/d'
+  "body: hard links"       '/# guard:nlink$/d'
+  "body: size cap"         '/# guard:size$/d'
+  "own dir: symlink"       '/# guard:own-dir-symlink$/d'
+  "own files: planted"     '/# guard:own-files$/d'
   "dump assign"          's/^assign_owner() .*/assign_owner() { return 0; }/'
   "assign read-back"     's/^assign_owner() .*/assign_owner() { lin issue update "$1" --assignee "$PC_TRACKER_EMAIL" >\/dev\/null 2>\&1; }/'
   "owner compared by name" 's/assignee_id: (.assignee.id \/\/ null)/assignee_id: (.assignee.name \/\/ null)/'

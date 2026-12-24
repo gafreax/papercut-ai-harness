@@ -14,12 +14,13 @@
 #   PC_STATUS_IN_REVIEW, PC_REPO, PC_CHECKOUT
 
 set -uo pipefail
+zmodload -F zsh/stat b:zstat
 
 verb="${1:-}"
 run_dir="${2:-}"
 
 [[ -n "$verb" && -n "$run_dir" ]] || { print -r -- "usage: linear.sh <dump|replay> <run_dir>" >&2; exit 2; }
-run_dir="${run_dir:A}"
+run_dir="${run_dir:P}"
 
 # The CLI reads an optional per-repository config walking up from the cwd, as
 # thomctl does; run where the Jira adapter runs, so tracker.cwd means the same.
@@ -198,12 +199,65 @@ fi
 
 [[ -f "$run_dir/eligible.txt" ]] || { print -r -- "linear.sh: no eligible.txt in $run_dir" >&2; exit 1; }
 
+# The log, the ledger and parked.tsv are written by this replay into a
+# directory the agents could write to: refuse to start if one of them is a
+# symlink, not a regular file, or hard-linked elsewhere.
+for f in jira-actions.log jira-actions.applied parked.tsv; do
+  p="$run_dir/$f"
+  [[ -e "$p" || -L "$p" ]] || continue
+  [[ -L "$p" || ! -f "$p" || "$(zstat +nlink -- "$p" 2>/dev/null)" != 1 ]] && { print -r -- "linear.sh: $p is a symlink, not a regular file, or hard-linked; refusing to write to it" >&2; exit 1; }  # guard:own-files
+done
+
 # Guards, one line each. Checked before any CLI call: the CLI also takes URLs,
 # `@git` and `@jj` as issue references, so a key must never reach it
 # unvalidated. Key-shaped first: grep reads a pattern with a newline in it as
 # several patterns, and "<any URL>\nABC-1" would match on its second line.
 is_eligible() { [[ "$1" =~ ^[A-Za-z][A-Za-z0-9]*-[0-9]+$ ]] && grep -qxF -- "$1" "$run_dir/eligible.txt"; }
-inside_run_dir() { [[ -f "$1" && "${1:A}" == "$run_dir"/* ]]; }
+
+# ---------------------------------------------------------------------------
+# Files the agents name (body_file) and files this replay writes live in the
+# run dir, which the agents can write to. A path is resolved ONCE, every check
+# runs on the resolved path, and only that path is read afterwards: checking
+# the raw path and reading a re-resolved one can be steered by a symlinked
+# directory (`comments/d/../pipe`) to a FIFO, and the replay hangs holding the
+# run lock. Resolved with `:P` (realpath), not `:A`: `:A` drops `d/..`
+# lexically before following symlinks, so it names a different file than the
+# kernel would open. Each check is one line, so a test can remove it and see the suite
+# notice.
+# ---------------------------------------------------------------------------
+MAX_BODY_BYTES=65536
+# <raw path>: on success BODY is the resolved path; on failure BODY_WHY says why.
+body_check() {
+  local raw="$1" p="${1:P}" n
+  BODY="" BODY_WHY=""
+  [[ -n "$raw" ]] || { BODY_WHY="no body_file"; return 1; }
+  [[ "$p" == "$run_dir"/* ]] || { BODY_WHY="outside the run dir"; return 1; }  # guard:prefix
+  [[ -f "$p" ]] || { BODY_WHY="missing or not a regular file"; return 1; }  # guard:regular
+  n=$(zstat +nlink -- "$p" 2>/dev/null); (( ${n:-0} == 1 )) || { BODY_WHY="has ${n:-?} hard links"; return 1; }  # guard:nlink
+  n=$(zstat +size -- "$p" 2>/dev/null); (( ${n:-0} <= MAX_BODY_BYTES )) || { BODY_WHY="larger than $MAX_BODY_BYTES bytes"; return 1; }  # guard:size
+  BODY="$p"
+}
+body_reject() { print -r -- "body_file '$1' (resolved '${1:P}') rejected: $BODY_WHY"; }
+
+# <subdir>: a directory of the run dir this replay writes into. Refused when
+# it is a symlink or not a directory, so a write cannot be sent elsewhere.
+own_dir() {
+  local d="$run_dir/$1"
+  [[ ! -L "$d" ]] || return 1  # guard:own-dir-symlink
+  [[ -d "$d" ]] || mkdir "$d" 2>/dev/null || return 1
+  [[ -d "$d" ]]
+}
+# <subdir> <name>: stdin into <subdir>/<name> through a fresh temp file and a
+# rename, which replaces whatever entry is there instead of writing through
+# it. Prints the path written.
+own_write() {
+  local d="$run_dir/$1" target="$run_dir/$1/$2" tmp
+  own_dir "$1" || return 1
+  [[ ! -d "$target" ]] || return 1
+  tmp=$(mktemp "$d/.tmp.XXXXXX") || return 1
+  cat >"$tmp" && mv -f "$tmp" "$target" || { rm -f "$tmp"; return 1; }
+  print -r -- "$target"
+}
 status_allowed() { [[ -n "$1" && ( "$1" == "${PC_STATUS_IN_PROGRESS:-}" || "$1" == "${PC_STATUS_IN_REVIEW:-}" ) ]]; }
 # Anchored at both ends, digits only: `pull/42/../../x` would pass a glob, and
 # the code host normalises it back to PR 42.
@@ -227,11 +281,11 @@ comment_landed() { [[ -n "$1" && -n "$2" ]] && (( $2 > $1 )); }
 # `ask` adds itself (owner, reporter): drop every profile URL, of any
 # workspace, with whatever path or query follows, from what the agents wrote.
 strip_profiles() { sed -E 's#(https?://)?(www\.)?linear\.app/[^/[:space:]]+/profiles/[^[:space:]]*##g'; }
-# <body file> <what>: prints the path of the copy to post, logging a strip.
+# <checked body path> <what>: prints the path of the copy to post, logging a
+# strip. Fails if the copy cannot be written safely.
 postable_body() {
-  local out="$run_dir/posted/$(shasum -a 256 <"$1" | cut -c1-16).md"
-  mkdir -p "$run_dir/posted"
-  strip_profiles <"$1" >"$out"
+  local out
+  out=$(strip_profiles <"$1" | own_write posted "$(shasum -a 256 <"$1" | cut -c1-16).md") || return 1
   cmp -s "$1" "$out" || jlog "STRIP profile URL(s) from $2: an agent may not mention people" >&2
   print -r -- "$out"
 }
@@ -245,9 +299,11 @@ postable_body() {
 # comment.
 # ---------------------------------------------------------------------------
 applied_ledger="$run_dir/jira-actions.applied"
+# The body is read only once it has passed body_check; a rejected one is not
+# read at all (it could be a FIFO), and its action is rejected below anyway.
 action_id() {
   local body_file; body_file=$(jq -r '.body_file // empty' <<<"$1" 2>/dev/null)
-  { print -r -- "$1"; [[ -f "$body_file" ]] && cat "$body_file"; } | shasum -a 256 | cut -d' ' -f1
+  { print -r -- "$1"; [[ -n "$body_file" ]] && body_check "$body_file" && cat -- "$BODY"; } | shasum -a 256 | cut -d' ' -f1
 }
 already_applied() { [[ -f "$applied_ledger" ]] && grep -qxF -- "$1" "$applied_ledger"; }
 mark_applied() { dry || print -r -- "$1" >>"$applied_ledger"; }
@@ -284,8 +340,9 @@ for f in "$run_dir"/jira-actions/*.jsonl; do
       comment)
         body_file=$(jq -r '.body_file // empty' <<<"$line")
         is_eligible "$key" || { jlog "REJECT comment: '$key' not eligible"; continue; }
-        inside_run_dir "$body_file" || { jlog "REJECT comment on $key: body_file outside the run dir or missing"; continue; }
-        post_file=$(postable_body "$body_file" "comment on $key")
+        body_check "$body_file" || { jlog "REJECT comment on $key: $(body_reject "$body_file")"; continue; }
+        post_file=$(postable_body "$BODY" "comment on $key") \
+          || { jlog "FAIL comment $key: cannot write the copy to post (posted/ is not a plain directory)"; continue; }
         if dry; then jlog "DRY: comment $key from $post_file"; continue; fi
         before=$(comment_count "$key")
         lin issue comment add "$key" --body-file "$post_file" --yes >/dev/null 2>&1
@@ -325,19 +382,19 @@ for f in "$run_dir"/jira-actions/*.jsonl; do
           reporter_url=$(member_field id "$reporter" url)
           [[ -n "$reporter_url" ]] && mentions+=("$reporter_url")
         fi
-        mkdir -p "$run_dir/asks"
-        body_file="$run_dir/asks/$key.md"
-        {
-          print -r -- "${(j: :)mentions} questions before an agent can pick this up. Labelled $hitl_label, so the daily paper-cut run skips it until they are answered:"
-          print
-          jq -r '.questions | to_entries[] | "\(.key + 1). \(.value | gsub("\n"; " "))"' <<<"$line" >"$body_file.q"
-          strip_profiles <"$body_file.q"
-          print
-          print -r -- "Once answered, remove the $hitl_label label: the next run will pick it up or split it into smaller issues."
-        } >"$body_file"
-        strip_profiles <"$body_file.q" | cmp -s - "$body_file.q" \
+        questions=$(jq -r '.questions | to_entries[] | "\(.key + 1). \(.value | gsub("\n"; " "))"' <<<"$line")
+        clean_questions=$(print -r -- "$questions" | strip_profiles)
+        [[ "$clean_questions" == "$questions" ]] \
           || jlog "STRIP profile URL(s) from the questions on $key: an agent may not mention people" >&2
-        rm -f "$body_file.q"
+        if ! body_file=$({
+              print -r -- "${(j: :)mentions} questions before an agent can pick this up. Labelled $hitl_label, so the daily paper-cut run skips it until they are answered:"
+              print
+              print -r -- "$clean_questions"
+              print
+              print -r -- "Once answered, remove the $hitl_label label: the next run will pick it up or split it into smaller issues."
+            } | own_write asks "$key.md"); then
+          jlog "FAIL ask $key: cannot write the question comment (asks/ is not a plain directory)"; continue
+        fi
 
         if dry; then
           jlog "DRY: ask $key — comment mentioning ${#mentions} member(s), then label $hitl_label"
@@ -435,9 +492,8 @@ for f in "$run_dir"/jira-actions/*.jsonl; do
         body_file=$(jq -r '.body_file // empty' <<<"$line")
         mode=$(jq -r '.mode // "hitl"' <<<"$line")
         relates=$(jq -r '.relates_to // empty' <<<"$line")
-        if [[ -z "$title" ]] || ! inside_run_dir "$body_file"; then
-          jlog "REJECT create-slice: missing title or body_file outside the run dir"; continue
-        fi
+        [[ -n "$title" ]] || { jlog "REJECT create-slice: no title"; continue; }
+        body_check "$body_file" || { jlog "REJECT create-slice '$title': $(body_reject "$body_file")"; continue; }
         # The parent is what links the slice back, and the only place its
         # creation can be confirmed: the CLI prints no key to parse.
         is_eligible "$relates" || { jlog "REJECT create-slice: relates_to '$relates' not eligible"; continue; }
@@ -447,7 +503,8 @@ for f in "$run_dir"/jira-actions/*.jsonl; do
         clean_title=$(print -r -- "$title" | strip_profiles)
         [[ "$clean_title" == "$title" ]] || jlog "STRIP profile URL(s) from the title of slice '$clean_title': an agent may not mention people" >&2
         title="$clean_title"
-        post_file=$(postable_body "$body_file" "slice '$title'")
+        post_file=$(postable_body "$BODY" "slice '$title'") \
+          || { jlog "FAIL create-slice ($title): cannot write the copy to post (posted/ is not a plain directory)"; continue; }
         if dry; then
           jlog "DRY: create sub-issue of $relates '$title' from $post_file ($mode)"
           continue
