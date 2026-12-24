@@ -133,7 +133,7 @@ are not used. Status names are the team's workflow state names, verbatim
   `~/.local/state/papercuts/`, with `.env` loading off and an environment
   rebuilt from scratch; `gh` likewise, keeping only its own token. The
   adapter refuses to start if a `.env`, `.linear.toml`, `linear.toml` or
-  `.git` could configure the CLI there. `linear.sh auth-check` checks the
+  `.git` or `.jj` could configure the CLI there. `linear.sh auth-check` checks the
   login the same way: use it in the preflight check and nowhere call
   `linear` directly.
 - The CLI version is pinned: set `tracker.linear_version` to the exact
@@ -153,12 +153,13 @@ are not used. Status names are the team's workflow state names, verbatim
 - `updated.tsv` and `parked.tsv` hold an item's last activity: the later of
   `updatedAt` and its newest comment, because a comment does not change
   `updatedAt` in Linear and a human reply must unpark the item.
-- Agent-written text (comments, `ask` questions, slice titles and bodies) that
-  links a Linear profile is rejected: in Linear Markdown that link notifies
-  the person. The check decodes percent-escapes and HTML entities, refuses
-  look-alike characters in the host and `<user …>` tags, and then looks for
-  a `profiles` path segment under `linear.app`; an issue whose slug contains
-  "profiles" passes. The only mentions are the ones `ask` adds itself.
+- Agent-written text (comments, `ask` questions, slice titles and bodies) is
+  posted without the Linear profile links and `<user id=…>` tags in it: in
+  Linear Markdown either one notifies the person. A link counts when, once
+  percent-escapes and HTML entities are decoded, its host is `linear.app` and
+  a path segment is exactly `profiles`; an issue whose slug contains
+  "profiles", or code such as `<User[]>`, is left alone. What was stripped is
+  logged. The only mentions are the ones `ask` adds itself.
 - `create-slice` needs `relates_to`. With `scope.parent` the slice is a
   sub-issue of that parent, related to `relates_to`; with a label scope only,
   a sub-issue of `relates_to`. It carries `scope.label`; mode `hitl`, the
@@ -169,7 +170,9 @@ are not used. Status names are the team's workflow state names, verbatim
   nothing is written. When the write reported success but its read-back
   fails, the action is `UNKNOWN`: recorded in `jira-actions.unknown` and
   held from automatic retry until a human has checked the item and deleted
-  the line. A write that itself failed stays a retryable FAIL.
+  the line. A failed assign or transition stays a retryable FAIL; a
+  comment, `ask` or slice is not safe to repeat, so when its read-back fails
+  it is `UNKNOWN` even if the write itself reported an error.
 - `ask` adds the label with `--add-label`, never `--label`, which replaces the
   whole set.
 - `tests/linear-adapter.sh` covers the contract against `linear` and `gh`

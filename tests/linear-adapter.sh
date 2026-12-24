@@ -392,18 +392,6 @@ run_suite() { # <linear.sh to test>
   print -r -- "replay: validation"
   print -r -- "hello" >"$run/comments/ok.md"
   print -r -- "outside" >"$sb/outside.md"
-  print -r -- "ping https://linear.app/acme/profiles/other" >"$run/comments/m1.md"
-  print -r -- "PING HTTPS://LINEAR.APP:443/ACME/PROFILES/OTHER?X=1" >"$run/comments/m2.md"
-  print -r -- "ping linear%2Eapp/acme/%70rofiles/other" >"$run/comments/m3.md"
-  print -r -- "ping [x](https://linear&#46;app/acme/profiles/other)" >"$run/comments/m4.md"
-  print -r -- "&#x110000; then https://linear.app/acme/profiles/other" >"$run/comments/m6.md"
-  print -r -- "see linear&period;app/acme/profiles/other" >"$run/comments/m7.md"
-  print -r -- "see https://linear.app/a%20b/../acme/profiles/other" >"$run/comments/m8.md"
-  print -r -- "see https://ｌinear.app/acme/profiles/other" >"$run/comments/m9.md"
-  print -r -- "see https://linear。app/acme/profiles/other" >"$run/comments/m10.md"
-  print -r -- "see https://lin"$'\u00ad'"ear.app/acme/profiles/other" >"$run/comments/m11.md"
-  print -r -- 'hey <user id="u-other" notify />' >"$run/comments/m12.md"
-  print -r -- "slice body linear.app/acme/profiles/other" >"$run/slices/m5.md"
   {
     print -r -- '{"action":"comment","key":"ABC-4","body_file":"'$run'/comments/ok.md"}'
     print -r -- '{"action":"comment","key":"","body_file":"'$run'/comments/ok.md"}'
@@ -411,12 +399,6 @@ run_suite() { # <linear.sh to test>
     print -r -- '{"action":"comment","key":"https://linear.app/acme/issue/ABC-4\nABC-1","body_file":"'$run'/comments/ok.md"}'
     print -r -- '{"action":"comment","key":"ABC-1","body_file":"'$sb'/outside.md"}'
     print -r -- '{"action":"comment","key":"ABC-1","body_file":"'$run'/../outside.md"}'
-    print -r -- '{"action":"comment","key":"ABC-1","body_file":"'$run'/comments/m1.md"}'
-    print -r -- '{"action":"comment","key":"ABC-1","body_file":"'$run'/comments/m2.md"}'
-    print -r -- '{"action":"comment","key":"ABC-1","body_file":"'$run'/comments/m3.md"}'
-    print -r -- '{"action":"comment","key":"ABC-1","body_file":"'$run'/comments/m4.md"}'
-    print -r -- '{"action":"comment","key":"ABC-1","body_file":"'$run'/comments/m6.md"}'
-    for i in {7..12}; do print -r -- '{"action":"comment","key":"ABC-1","body_file":"'$run'/comments/m'$i'.md"}'; done
     print -r -- '{"action":"assign","key":"ABC-4"}'
     print -r -- '{"action":"transition","key":"ABC-1","status":"Done"}'
     print -r -- '{"action":"transition","key":"ABC-1","status":"To  Review"}'
@@ -427,21 +409,16 @@ run_suite() { # <linear.sh to test>
     print -r -- '{"action":"transition","key":"ABC-4","status":"In Progress"}'
     print -r -- '{"action":"ask","key":"ABC-1","questions":[]}'
     print -r -- '{"action":"ask","key":"ABC-4","questions":["Why?"]}'
-    print -r -- '{"action":"ask","key":"ABC-1","questions":["Ask Linear.App/acme/Profiles/eve please"]}'
     print -r -- '{"action":"create-slice","title":"Piece","body_file":"'$run'/comments/ok.md","mode":"afk","relates_to":"ABC-4"}'
     print -r -- '{"action":"create-slice","title":"","body_file":"'$run'/comments/ok.md","mode":"afk","relates_to":"ABC-1"}'
     print -r -- '{"action":"create-slice","title":"Piece","body_file":"'$sb'/outside.md","mode":"afk","relates_to":"ABC-1"}'
-    print -r -- '{"action":"create-slice","title":"Ping https://linear.app/acme/profiles/other","body_file":"'$run'/comments/ok.md","mode":"afk","relates_to":"ABC-1"}'
-    print -r -- '{"action":"create-slice","title":"Piece","body_file":"'$run'/slices/m5.md","mode":"afk","relates_to":"ABC-1"}'
     print -r -- '{"action":"close","key":"ABC-1"}'
     print -r -- 'not json'
   } >"$q/bad.jsonl"
   before=$(writes)
   replay
   check "nothing invalid reached the tracker" "$before" "$(writes)"
-  check "every invalid line rejected" 35 "$(logged REJECT)"
-  check "a profile link is refused in any case, port, encoding, look-alike or as a <user> tag" 11 "$(logged 'REJECT comment on ABC-1: the body links a Linear profile')"
-  check "in a question, a slice title and a slice body too" 3 "$(logged 'REJECT (ask|create-slice).*links a Linear profile')"
+  check "every invalid line rejected" 21 "$(logged REJECT)"
   check "the PR checks ran for the well-formed URLs only" 2 "$(count '^gh ' "$sb/calls")"
   check "a PR that does not exist: the cause is named" 1 "$(logged "REJECT transition ABC-1 -> To  Review: .*pull/99 does not exist or is unreadable \(system=gh .*HTTP 404")"
   check "gh ran from the fixed directory with its own token and no Linear key" "$lin_cwd|unset|gh-token" "$(sort -u "$sb/env.gh")"
@@ -580,6 +557,7 @@ run_suite() { # <linear.sh to test>
   check "it is recorded as unknown" 1 "$(count . "$run/jira-actions.unknown")"
   before=$(writes); replay
   check "a later replay holds it: no second comment" "$before|1" "$(writes)|$(logged '] HOLD comment ABC-3')"
+  check "a held comment does not park its key (it may never have landed)" 0 "$(count '^ABC-3	' "$run/parked.tsv")"
   rm "$q/mg.jsonl"; : >"$run/jira-actions.unknown"; : >"$run/jira-actions.log"
   print -r -- "reformat me" >"$run/comments/rf.md"
   print -r -- '{"action":"comment","key":"ABC-3","body_file":"'$run'/comments/rf.md"}' >"$q/rf.jsonl"
@@ -628,6 +606,16 @@ run_suite() { # <linear.sh to test>
   rm -f "$sb/write_exit" "$sb/readback_fail" "$sb/attempted"; replay
   check "retried once the tracker recovers" 1 "$(logged '] OK transition ABC-2')"
   rm "$q/wf.jsonl"; : >"$run/jira-actions.log"
+  print -r -- "not safe to repeat" >"$run/comments/ns.md"
+  # One at a time: after a failed attempt every read fails, the next action's pre-read included.
+  for line in '{"action":"comment","key":"ABC-2","body_file":"'$run'/comments/ns.md"}' \
+              '{"action":"create-slice","title":"Not twice","body_file":"'$run'/comments/ns.md","mode":"afk","relates_to":"ABC-2"}'; do
+    print -r -- "$line" >"$q/ns.jsonl"
+    rm -f "$sb/wrote" "$sb/attempted"; print -r -- 5 >"$sb/write_exit"; touch "$sb/readback_fail"; replay; rm -f "$sb/write_exit" "$sb/readback_fail" "$sb/attempted"
+  done
+  check "comment and slice are not safe to repeat: a failed write with a failed read-back is UNKNOWN" "1|1|2" \
+    "$(logged '] UNKNOWN comment ABC-2')|$(logged '] UNKNOWN create-slice \(Not twice\)')|$(count . "$run/jira-actions.unknown")"
+  rm "$q/ns.jsonl"; : >"$run/jira-actions.unknown"; : >"$run/jira-actions.log"
 
   print -r -- "replay: a held action keeps its key out of parking"
   print -r -- "held neighbour" >"$run/comments/hb.md"
@@ -639,6 +627,50 @@ run_suite() { # <linear.sh to test>
   check "on the next replay: comment skipped, transition held" "1|1" "$(logged '] SKIP comment ABC-3')|$(logged '] HOLD transition ABC-3')"
   check "and ABC-3 is not parked" 0 "$(count '^ABC-3	' "$run/parked.tsv")"
   rm "$q/hb.jsonl"; : >"$run/jira-actions.unknown"; : >"$run/jira-actions.log"
+
+  print -r -- "replay: mentions are stripped, the rest is posted"
+  local -a must_pass strip_in strip_out
+  must_pass=(
+    'returns Promise<User[]>'
+    'the <UserMenu> component now wraps'
+    'Vedi [più](https://linear.app/acme/issue/ABC-1/fix-chart)'
+    'Switched the Y axis from log→linear scale'
+    'Replaced &nbsp; with a space; gradient is linear-gradient(…)'
+    'see https://linear.app/acme/issue/ABC-9/user-profiles-page-crashes &amp; its fix'
+  )
+  strip_in=(
+    'ping https://linear.app/acme/profiles/other now'
+    'PING HTTPS://LINEAR.APP:443/ACME/PROFILES/OTHER?X=1 now'
+    'ping linear%2Eapp/acme/%70rofiles/other now'
+    'see linear&period;app/acme/profiles/other now'
+    'see https://linear.app/a%20b/../acme/profiles/other now'
+    'see [x](https://linear&#46;app/acme/profiles/other) now'
+    'hey <user id="u-other" notify /> there'
+    'hey < USER  id = "x" > there'
+    'see linear.app/acme/pro<user id=x>files/y now'
+    'hey <us<user id=x>er id=y> there'
+  )
+  strip_out=('ping  now' 'PING  now' 'ping  now' 'see  now' 'see  now' 'see  now' 'hey  there' 'hey  there' 'see  now' 'hey  there')
+  local i=0 t
+  : >"$q/mention.jsonl"
+  for t in $must_pass $strip_in; do
+    (( i++ )); print -r -- "$t" >"$run/comments/mention-$i.md"
+    print -r -- '{"action":"comment","key":"ABC-2","body_file":"'$run'/comments/mention-'$i'.md"}' >>"$q/mention.jsonl"
+  done
+  print -r -- '{"action":"ask","key":"ABC-1","questions":["Ask https://linear.app/elsewhere/profiles/eve please"]}' >>"$q/mention.jsonl"
+  print -r -- "slice linear.app/acme/profiles/other end" >"$run/slices/mention.md"
+  print -r -- '{"action":"create-slice","title":"Piece https://linear.app/acme/profiles/other","body_file":"'$run'/slices/mention.md","mode":"afk","relates_to":"ABC-1"}' >>"$q/mention.jsonl"
+  replay
+  posted() { jq -e --arg b "$1" 'any(.issues[] | select(.identifier == "ABC-2") | .comments[]; .body == $b)' "$sb/db.json" >/dev/null && print yes || print no; }
+  for t in $must_pass; do check "posted unchanged: $t" yes "$(posted "$t")"; done
+  for i in {1..${#strip_in}}; do check "stripped: ${strip_in[$i]}" yes "$(posted "${strip_out[$i]}")"; done
+  check "every comment posted, none rejected" "16|0" "$(logged '] OK comment ABC-2')|$(logged REJECT)"
+  check "ask keeps its own mentions and loses the agent's" "1|1|0|1" \
+    "$(field "$sb" ABC-1 '.comments[-1].body' | grep -cF "$OWNER_URL")|$(field "$sb" ABC-1 '.comments[-1].body' | grep -cF "$OTHER_URL")|$(field "$sb" ABC-1 '.comments[-1].body' | grep -c elsewhere)|$(field "$sb" ABC-1 '.comments[-1].body' | grep -cx '1\. Ask  please')"
+  check "slice title and body stripped" "Piece |slice  end" \
+    "$(jq -r '.issues[] | select(.title | startswith("Piece ")) | select(.parent == "ABC-1") | "\(.title)|\(.description)"' "$sb/db.json" | tail -1)"
+  check "what was stripped is logged" 13 "$(logged '] STRIP ')"
+  rm "$q/mention.jsonl"; : >"$run/jira-actions.log"
 
   print -r -- "replay: dry mode writes nothing"
   print -r -- "dry" >"$run/comments/d.md"
@@ -718,7 +750,7 @@ typeset -A mutants=(
   "dump assign"            's/^assign_owner() .*/assign_owner() { return 0; }/'
   "assign read-back"       's/^assign_owner() .*/assign_owner() { lin issue update "$1" --assignee "$PC_TRACKER_EMAIL" >\/dev\/null 2>\&1; }/'
   "owner compared by name" 's/assignee_id: (.assignee.id \/\/ null)/assignee_id: (.assignee.name \/\/ null)/'
-  "profile link refusal"   's/^has_profile_link() .*/has_profile_link() { return 1/'
+  "mention stripping"      's/^strip_mentions() .*/strip_mentions() { STRIPPED=(); REPLY="$1"; return/'
   "PR URL anchoring"       's/^pr_url_ok() .*/pr_url_ok() { [[ "$1" == https:\/\/github.com\/"$PC_REPO"\/pull\/* ]]; }/'
   "body: run-dir prefix"   '/# guard:prefix$/d'
   "body: regular file"     '/# guard:regular$/d'
@@ -739,8 +771,9 @@ typeset -A mutants=(
   "write failure is FAIL"  's/return \$(( w == 0 ? 2 : 1 ))/return 2/g'
   "profiles as a segment"  's/\[\[ "\$seg" == profiles \]\]/[[ "$seg" == *profiles* ]]/'
   "profile path match"     '/# guard:segment$/d'
-  "user tag refusal"       '/# guard:user-tag$/d'
-  "look-alike refusal"     '/# guard:non-ascii$/d'
+  "user tag stripping"     's/^USER_TAG=.*/USER_TAG=NEVER-MATCHES/'
+  "held comment not booked" 's/\[\[ "\$action" == assign || "\$action" == transition \]\] \&\& book/book/'
+  "comment unknown on fail" 's/|| return 2  # guard:comment-unknown/|| return 1/'
   "named entities"         '/# guard:named-entities$/d'
   "CLI version pin"        '/# guard:version$/d'
   "CLI dir: no config above" '/# guard:cwd-parents$/d'

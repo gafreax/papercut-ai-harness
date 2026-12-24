@@ -95,6 +95,9 @@ EVAL_UNLESS=1
 [[ "${PAPERCUTS_PREFLIGHT_IGNORE_UNLESS:-}" == 1 ]] && EVAL_UNLESS=0
 typeset -A NOT_NEEDED
 export PAPERCUTS_HARNESS_DIR="$HARNESS_DIR"
+# A Linear login check runs through trackers/linear.sh auth-check, which
+# checks the CLI version against the pinned one.
+export PC_LINEAR_VERSION="$(jq -r '.tracker.linear_version // empty' "$CONFIG" 2>/dev/null)"
 
 # Runs one test with a deadline: a command that hangs on a dead network must
 # not hold the run forever.

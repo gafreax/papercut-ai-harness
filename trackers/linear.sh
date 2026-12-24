@@ -74,7 +74,7 @@ fi
 # no git repository around it (the CLI reads repository settings).
 d="$LIN_CWD"
 while :; do
-  for f in .env .linear.toml .git; do
+  for f in .env .linear.toml .git .jj; do
     [[ -e "$d/$f" || -L "$d/$f" ]] && { print -r -- "linear.sh: $d/$f could configure the CLI; remove it" >&2; exit 1; }  # guard:cwd-parents
   done
   [[ "$d" == / ]] && break
@@ -403,19 +403,19 @@ own_write() {
 
 # ---------------------------------------------------------------------------
 # Agent-written text is Linear Markdown, where a member's profile URL is a
-# mention that notifies them. The only mentions a run may make are the ones
-# `ask` adds itself (owner, reporter). Anything an agent wrote that points at
-# a Linear profile — any case, port, percent- or HTML-encoding, backslash
-# escape — is rejected, not cleaned: a cleaner chases encodings, a refusal
-# does not need to.
+# mention that notifies them, and so is a `<user id=…>` tag. The only
+# mentions a run may make are the ones `ask` adds itself (owner, reporter),
+# so both are stripped from whatever an agent wrote, and the rest is posted.
+# A link counts when, once decoded (percent-escapes, numeric and common
+# named HTML entities, backslashes, case), its host is linear.app and one of
+# its path segments is exactly `profiles`: an issue whose slug merely says
+# "profiles" stays. Stripping repeats until nothing matches, so removing one
+# piece cannot join two others into a new link.
 # ---------------------------------------------------------------------------
-has_profile_link() {
-  local s="$1" prev tok ascii rest seg
-  local -a segs
-  # Decode until nothing changes: percent-escapes, numeric and named HTML
-  # entities. Only ASCII code points are decoded (the pattern is ASCII, and
-  # anything else can produce bytes a matcher refuses); unknown named
-  # entities near "linear" are refused below rather than guessed.
+decode_text() {
+  local s="$1" prev
+  # Only ASCII code points are decoded: the pattern is ASCII, and anything
+  # else can produce bytes a matcher refuses.
   repeat 5; do
     prev="$s"
     s=${s//(#b)%([0-7][0-9A-Fa-f])/${(#):-0x$match[1]}}
@@ -424,22 +424,12 @@ has_profile_link() {
     s=${s//(#i)\&period\;/.}; s=${s//(#i)\&sol\;//}; s=${s//(#i)\&colon\;/:}; s=${s//(#i)\&tab\;/ }; s=${s//(#i)\&newline\;/ }; s=${s//(#i)\&amp\;/&}; s=${s//(#i)\&num\;/#}; s=${s//(#i)\&percnt\;/%}; s=${s//(#i)\&lt\;/<}; s=${s//(#i)\&gt\;/>}  # guard:named-entities
     [[ "$s" == "$prev" ]] && break
   done
-  s="${(L)s//\\/}"
-  # A user mention written as a tag notifies just the same.
-  [[ "$s" == *'<user'* ]] && return 0  # guard:user-tag
-  [[ "$s" == *\&[a-z0-9]##\;* && "${s//[[:space:]]/}" == *linear* ]] && return 0
-  # Look-alikes: a fullwidth letter, an ideographic full stop, a soft hyphen
-  # or a zero-width space inside a word that otherwise spells the host.
-  for tok in ${=s}; do
-    [[ "$tok" == *[^$'\x01'-$'\x7f']* ]] || continue
-    ascii="${tok//[^$'\x01'-$'\x7f']/}"
-    [[ "$ascii" == *linear* || "$ascii" == *.app* ]] && return 0  # guard:non-ascii
-  done
-  # Then the URL itself: host linear.app (any port), and a path segment that
-  # is exactly `profiles` (`/<org>/profiles/<user>`). Whitespace is dropped
-  # first, so `%20` or a tab cannot split it; an issue whose slug merely
-  # contains "profiles" is fine.
-  s="${s//[[:space:]]/}"
+  print -r -- "${(L)s//\\/}"
+}
+is_profile_url() { # <one whitespace-free token>
+  local s rest seg
+  local -a segs
+  s=$(decode_text "$1"); s="${s//[[:space:]]/}"
   while [[ "$s" == *linear.app* ]]; do
     rest="${s#*linear.app}"; s="$rest"
     rest="${rest##:[0-9]#}"
@@ -449,6 +439,37 @@ has_profile_link() {
     for seg in $segs; do [[ "$seg" == profiles ]] && return 0; done  # guard:segment
   done
   return 1
+}
+# The tag form only: `<user id=…>`, any case and spacing. `<User[]>` or a
+# `<UserMenu>` component is code, not a mention.
+USER_TAG='(#i)\<[[:space:]]#user[[:space:]]##id[[:space:]]#=[^>'$'\n'']#(\>|)'
+# <text>: REPLY is the text without profile links and user tags; STRIPPED
+# lists what went. Sets variables instead of printing, so the caller can log
+# STRIPPED: a $(…) would lose it.
+strip_mentions() {
+  local text="$1" prev out rest tok norm
+  STRIPPED=()
+  repeat 10; do
+    prev="$text"
+    norm=$(decode_text "$text")
+    [[ "${norm//[[:space:]]/}" == *linear.app* || "$norm" == *\<[[:space:]]#user[[:space:]]##id* ]] || break
+    while [[ "$text" == (#b)(*)(${~USER_TAG})(*) ]]; do  # guard:user-tag
+      STRIPPED+=("$match[2]"); text="$match[1]$match[4]"
+    done
+    out=""; rest="$text"
+    while [[ -n "$rest" ]]; do
+      if [[ "$rest" == (#b)([[:space:]]##)(*) ]]; then
+        out+="$match[1]"; rest="$match[2]"
+      else
+        [[ "$rest" == (#b)([^[:space:]]##)(*) ]]
+        tok="$match[1]"; rest="$match[2]"
+        if is_profile_url "$tok"; then STRIPPED+=("$tok"); else out+="$tok"; fi
+      fi
+    done
+    text="$out"
+    [[ "$text" == "$prev" ]] && break
+  done
+  REPLY="$text"
 }
 
 status_allowed() { [[ -n "$1" && ( "$1" == "${PC_STATUS_IN_PROGRESS:-}" || "$1" == "${PC_STATUS_IN_REVIEW:-}" ) ]]; }
@@ -485,8 +506,9 @@ post_comment() { # <key> <file>
   clear_err
   lin issue comment add "$1" --body-file "$2" --yes >/dev/null
   w=$?; WRITE_CAUSE=$(cause 'the CLI reported no error')
-  # A read-back that fails after a failed write is a failure, not a mystery.
-  after=$(item_comments "$1") || return $(( w == 0 ? 2 : 1 ))
+  # A comment is not safe to repeat: even after a failed write, a read-back
+  # that fails leaves it UNKNOWN (an exit 5 "may still have taken effect").
+  after=$(item_comments "$1") || return 2  # guard:comment-unknown
   jq -n --argjson b "$before" --argjson a "$after" --rawfile body "$2" --arg me "$ME_ID" '
     ($b | map(.id)) as $old | [$a[] | select(.id as $i | $old | index($i) | not)] as $new
     | if ($new | length) == 0 then 1
@@ -553,9 +575,10 @@ for f in "$run_dir"/jira-actions/*.jsonl; do
     fi
     if held "$id"; then
       jlog "HOLD $action $key: an earlier replay could not confirm it (see the UNKNOWN line); verify by hand and delete line $id from jira-actions.unknown to retry"
-      # Bookkept like a skip: a held transition still means work on the item,
-      # so a comment that did land must not get it parked.
-      book "$action" "$key"  # guard:hold-book
+      # A held assign or transition still means work on the item, so a
+      # comment that did land must not get it parked. A held comment or ask
+      # is not known to have landed, so it does not park the item either.
+      [[ "$action" == assign || "$action" == transition ]] && book "$action" "$key"  # guard:hold-book
       continue
     fi
 
@@ -565,11 +588,10 @@ for f in "$run_dir"/jira-actions/*.jsonl; do
         is_eligible "$key" || { jlog "REJECT comment: '$key' not eligible"; continue; }
         body_check "$body_file" || { jlog "REJECT comment on $key: $(body_reject "$body_file")"; continue; }
         # Post a private copy: what is checked is exactly what is sent.
-        post_file=$(own_write posted "$id.md" <"$BODY") \
+        strip_mentions "$(<"$BODY")"; clean="$REPLY"
+        (( ${#STRIPPED} )) && jlog "STRIP from the comment on $key (only ask may mention people): ${(j:, :)STRIPPED}"
+        post_file=$(print -r -- "$clean" | own_write posted "$id.md") \
           || { jlog "FAIL comment $key: cannot write the copy to post (posted/ is not a plain directory)"; continue; }
-        if has_profile_link "$(<"$post_file")"; then
-          jlog "REJECT comment on $key: the body links a Linear profile, which would notify that person; only ask may mention people"; continue
-        fi
         if dry; then jlog "DRY: comment $key from $post_file"; continue; fi
         post_comment "$key" "$post_file"
         case $? in
@@ -595,9 +617,8 @@ for f in "$run_dir"/jira-actions/*.jsonl; do
           jlog "REJECT ask on $key: no exclude label configured, so nothing would stop the next run from asking again"; continue
         fi
         questions=$(jq -r '.questions | to_entries[] | "\(.key + 1). \(.value | gsub("\n"; " "))"' <<<"$line")
-        if has_profile_link "$questions"; then
-          jlog "REJECT ask on $key: a question links a Linear profile, which would notify that person; the adapter adds the mentions itself"; continue
-        fi
+        strip_mentions "$questions"; questions="$REPLY"
+        (( ${#STRIPPED} )) && jlog "STRIP from the questions on $key (the adapter adds the mentions itself): ${(j:, :)STRIPPED}"
         [[ -z "$MEMBERS_ERR" ]] || { jlog "FAIL ask $key: $MEMBERS_ERR"; continue; }
         # A member's profile URL is how Linear writes a mention: pasted bare
         # it notifies them; `@name` and `[name](url)` stay plain text.
@@ -744,14 +765,13 @@ for f in "$run_dir"/jira-actions/*.jsonl; do
         [[ -n "$title" ]] || { jlog "REJECT create-slice: no title"; continue; }
         body_check "$body_file" || { jlog "REJECT create-slice '$title': $(body_reject "$body_file")"; continue; }
         is_eligible "$relates" || { jlog "REJECT create-slice: relates_to '$relates' not eligible"; continue; }
-        if has_profile_link "$title"; then
-          jlog "REJECT create-slice: the title links a Linear profile, which would notify that person"; continue
-        fi
-        post_file=$(own_write posted "$id.md" <"$BODY") \
+        strip_mentions "$title"; title="$REPLY"
+        (( ${#STRIPPED} )) && jlog "STRIP from a slice title: ${(j:, :)STRIPPED}"
+        [[ -n "${title//[[:space:]]/}" ]] || { jlog "REJECT create-slice: nothing left of the title once its mentions are stripped"; continue; }
+        strip_mentions "$(<"$BODY")"; clean="$REPLY"
+        (( ${#STRIPPED} )) && jlog "STRIP from the body of slice '$title': ${(j:, :)STRIPPED}"
+        post_file=$(print -r -- "$clean" | own_write posted "$id.md") \
           || { jlog "FAIL create-slice ($title): cannot write the copy to post (posted/ is not a plain directory)"; continue; }
-        if has_profile_link "$(<"$post_file")"; then
-          jlog "REJECT create-slice '$title': the body links a Linear profile, which would notify that person"; continue
-        fi
         labels=()
         [[ -n "${PC_TRACKER_LABEL:-}" ]] && labels+=(--label "$PC_TRACKER_LABEL")
         [[ "$mode" != "afk" && -n "$hitl_label" ]] && labels+=(--label "$hitl_label")
@@ -772,8 +792,8 @@ for f in "$run_dir"/jira-actions/*.jsonl; do
         wrc=$?
         create_cause=$(cause 'the CLI reported no error')
         if ! after=$(item_children "$parent"); then
-          if (( wrc == 0 )); then unknown "$id" "create-slice ($title) under $parent"
-          else jlog "FAIL create-slice ($title): the create failed ($create_cause); the read-back failed too"; fi
+          # Not safe to repeat either: unknown, whatever the create reported.
+          unknown "$id" "create-slice ($title) under $parent; the create reported: $create_cause"
           continue
         fi
         new=$(print -r -- "$after" | grep -vxF -f <(print -r -- "$before") | grep . | head -1)
