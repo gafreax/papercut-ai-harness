@@ -170,11 +170,19 @@ fi
 [[ -f "$run_dir/eligible.txt" ]] || { print -r -- "jira.sh: no eligible.txt in $run_dir" >&2; exit 1; }
 
 is_eligible() { grep -qxF "$1" "$run_dir/eligible.txt"; }
-# body_file comes from the agent-written queue, so it is untrusted. Compare
-# canonical paths (`:A` resolves `..` and symlinks) on both sides: a plain glob
-# lets `<run_dir>/../x` or a symlink out of the run dir through, and the run
-# dir itself may sit under a symlink (macOS /var -> /private/var).
-inside_run_dir() { [[ -f "$1" && "${1:A}" == "${run_dir:A}"/* ]]; }
+# body_file comes from the agent-written queue, so it is untrusted. It must be
+# an absolute path (a relative one would resolve against the tracker cwd) to a
+# regular file. Compare canonical paths (`:A` resolves `..` and symlinks) on
+# both sides: a plain glob lets `<run_dir>/../x` or a symlink out of the run dir
+# through, and the run dir itself may sit under a symlink (macOS /var ->
+# /private/var). Callers then hand the tool `${body_file:A}`, the path checked.
+inside_run_dir() { [[ "$1" == /* && -f "$1" && "${1:A}" == "${run_dir:A}"/* ]]; }
+# `ask` writes its own body file under asks/: refuse when an agent has planted
+# a symlink there (the directory or the file) that would send the write outside.
+asks_dir_ok() {
+  [[ ! -L "$run_dir/asks" ]] && mkdir -p "$run_dir/asks" \
+    && [[ "${run_dir:A}/asks" == "$run_dir/asks"(:A) && ! -L "$1" ]]
+}
 
 # ---------------------------------------------------------------------------
 # Neither CLI's exit code is evidence.
@@ -215,7 +223,9 @@ dry() { [[ "${PAPERCUTS_DRY_JIRA:-0}" == "1" ]]; }
 applied_ledger="$run_dir/jira-actions.applied"
 action_id() {
   local body_file; body_file=$(jq -r '.body_file // empty' <<<"$1" 2>/dev/null)
-  { print -r -- "$1"; [[ -f "$body_file" ]] && cat "$body_file"; } | shasum -a 256 | cut -d' ' -f1
+  # Read the body only once it passed the check: an unchecked path could be a
+  # FIFO or a device and hang the replay. A rejected line hashes alone.
+  { print -r -- "$1"; inside_run_dir "$body_file" && cat -- "${body_file:A}"; } | shasum -a 256 | cut -d' ' -f1
 }
 already_applied() { [[ -f "$applied_ledger" ]] && grep -qxF -- "$1" "$applied_ledger"; }
 mark_applied() { dry || print -r -- "$1" >>"$applied_ledger"; }
@@ -263,6 +273,7 @@ for f in "$run_dir"/jira-actions/*.jsonl; do
         if ! inside_run_dir "$body_file"; then
           jlog "REJECT comment on $key: body_file outside the run dir or missing"; continue
         fi
+        body_file=${body_file:A}
         if dry; then
           run_jira thomctl issue comment "$key" -f "$body_file"
         else
@@ -305,8 +316,8 @@ for f in "$run_dir"/jira-actions/*.jsonl; do
         mentions=$(jq -nc --arg id "$PC_TRACKER_ACCOUNT_ID" --arg name "$PC_TRACKER_USER" \
                      --argjson rep "${reporter:-null}" \
                      '[{id: $id, name: $name}] + (if $rep and $rep.id != $id then [$rep] else [] end)')
-        mkdir -p "$run_dir/asks"
         body_file="$run_dir/asks/$key.adf.json"
+        asks_dir_ok "$body_file" || { jlog "REJECT ask on $key: asks/ or its file is a symlink or lies outside the run dir"; continue; }
         jq -c --argjson m "$mentions" --arg label "$hitl_label" '
           def t: {type: "text", text: .};
           {type: "doc", version: 1, content: [
@@ -441,6 +452,7 @@ for f in "$run_dir"/jira-actions/*.jsonl; do
         if [[ -z "$title" ]] || ! inside_run_dir "$body_file"; then
           jlog "REJECT create-slice: missing title or body_file outside the run dir"; continue
         fi
+        body_file=${body_file:A}
         if [[ -n "$relates" ]] && ! is_eligible "$relates"; then
           jlog "REJECT create-slice: relates_to $relates not eligible"; continue
         fi
