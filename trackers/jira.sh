@@ -170,18 +170,40 @@ fi
 [[ -f "$run_dir/eligible.txt" ]] || { print -r -- "jira.sh: no eligible.txt in $run_dir" >&2; exit 1; }
 
 is_eligible() { grep -qxF "$1" "$run_dir/eligible.txt"; }
-# body_file comes from the agent-written queue, so it is untrusted. It must be
-# an absolute path (a relative one would resolve against the tracker cwd) to a
-# regular file. Compare canonical paths (`:A` resolves `..` and symlinks) on
-# both sides: a plain glob lets `<run_dir>/../x` or a symlink out of the run dir
-# through, and the run dir itself may sit under a symlink (macOS /var ->
-# /private/var). Callers then hand the tool `${body_file:A}`, the path checked.
-inside_run_dir() { [[ "$1" == /* && -f "$1" && "${1:A}" == "${run_dir:A}"/* ]]; }
-# `ask` writes its own body file under asks/: refuse when an agent has planted
-# a symlink there (the directory or the file) that would send the write outside.
-asks_dir_ok() {
-  [[ ! -L "$run_dir/asks" ]] && mkdir -p "$run_dir/asks" \
-    && [[ "${run_dir:A}/asks" == "$run_dir/asks"(:A) && ! -L "$1" ]]
+# body_file comes from the agent-written queue, so it is untrusted.
+# check_body_file <raw> sets body_path (the canonical path, the only one to read
+# or hand to a tool) or body_reject (the reason), and fails on reject. Every
+# test runs on that one canonical value: `:A` folds `..` before resolving
+# symlinks, so testing the raw path and reading the canonical one could look
+# at two different files (a regular one, then a FIFO that hangs the replay).
+# Both sides are canonical because the run dir may sit under a symlink (macOS
+# /var -> /private/var). A relative path would resolve against the tracker
+# cwd; a hard link passes the prefix test while pointing at a file elsewhere.
+zmodload -F zsh/stat b:zstat
+body_max=65536
+check_body_file() {
+  body_path= body_reject=
+  local raw="$1"
+  local p=${raw:A} root=${run_dir:A}
+  local -A st
+  [[ -n "$raw" ]]                  || { body_reject=missing; return 1; }
+  [[ "$raw" == /* ]]               || { body_reject=relative; return 1; }
+  [[ "$p" == "$root"/* ]]          || { body_reject=outside; return 1; }
+  [[ -f "$p" ]]                    || { body_reject="not regular"; return 1; }
+  zstat -H st -- "$p" 2>/dev/null  || { body_reject="not regular"; return 1; }
+  (( st[size] <= body_max ))       || { body_reject="too big"; return 1; }
+  (( st[nlink] == 1 ))             || { body_reject="hard link"; return 1; }
+  body_path=$p
+}
+body_rejected() { print -r -- "body_file $body_reject ('$1' -> '${1:A}')"; }
+# `ask` writes its own body file <file> under asks/: refuse when an agent has
+# planted a symlink there (the directory or the file), or a directory in place
+# of the file. The write itself goes to a temp file renamed over <file>, so a
+# planted hard link is replaced, not written through.
+asks_ok() {
+  local a="$run_dir/asks"
+  [[ ! -L "$a" ]] && mkdir -p -- "$a" \
+    && [[ "${a:A}" == "${run_dir:A}/asks" && ! -L "$1" && ! -d "$1" ]]
 }
 
 # ---------------------------------------------------------------------------
@@ -222,10 +244,10 @@ dry() { [[ "${PAPERCUTS_DRY_JIRA:-0}" == "1" ]]; }
 # ---------------------------------------------------------------------------
 applied_ledger="$run_dir/jira-actions.applied"
 action_id() {
-  local body_file; body_file=$(jq -r '.body_file // empty' <<<"$1" 2>/dev/null)
+  local bf; bf=$(jq -r '.body_file // empty' <<<"$1" 2>/dev/null)
   # Read the body only once it passed the check: an unchecked path could be a
   # FIFO or a device and hang the replay. A rejected line hashes alone.
-  { print -r -- "$1"; inside_run_dir "$body_file" && cat -- "${body_file:A}"; } | shasum -a 256 | cut -d' ' -f1
+  { print -r -- "$1"; check_body_file "$bf" && cat -- "$body_path"; } | shasum -a 256 | cut -d' ' -f1
 }
 already_applied() { [[ -f "$applied_ledger" ]] && grep -qxF -- "$1" "$applied_ledger"; }
 mark_applied() { dry || print -r -- "$1" >>"$applied_ledger"; }
@@ -270,15 +292,14 @@ for f in "$run_dir"/jira-actions/*.jsonl; do
       comment)
         body_file=$(jq -r '.body_file // empty' <<<"$line")
         is_eligible "$key" || { jlog "REJECT comment: $key not eligible"; continue; }
-        if ! inside_run_dir "$body_file"; then
-          jlog "REJECT comment on $key: body_file outside the run dir or missing"; continue
+        if ! check_body_file "$body_file"; then
+          jlog "REJECT comment on $key: $(body_rejected "$body_file")"; continue
         fi
-        body_file=${body_file:A}
         if dry; then
-          run_jira thomctl issue comment "$key" -f "$body_file"
+          run_jira thomctl issue comment "$key" -f "$body_path"
         else
           before=$(comment_count "$key")
-          thomctl issue comment "$key" -f "$body_file" >/dev/null 2>&1
+          thomctl issue comment "$key" -f "$body_path" >/dev/null 2>&1
           after=$(comment_count "$key")
           if [[ -n "$before" && -n "$after" && "$after" -gt "$before" ]]; then
             jlog "OK comment $key (comments $before -> $after)"
@@ -317,7 +338,8 @@ for f in "$run_dir"/jira-actions/*.jsonl; do
                      --argjson rep "${reporter:-null}" \
                      '[{id: $id, name: $name}] + (if $rep and $rep.id != $id then [$rep] else [] end)')
         body_file="$run_dir/asks/$key.adf.json"
-        asks_dir_ok "$body_file" || { jlog "REJECT ask on $key: asks/ or its file is a symlink or lies outside the run dir"; continue; }
+        asks_ok "$body_file" || { jlog "REJECT ask on $key: asks/ or $key.adf.json is a symlink or a directory, or asks/ lies outside the run dir"; continue; }
+        tmp=$(mktemp "$run_dir/asks/.$key.XXXXXX") || { jlog "FAIL ask $key: cannot write in asks/"; continue; }
         jq -c --argjson m "$mentions" --arg label "$hitl_label" '
           def t: {type: "text", text: .};
           {type: "doc", version: 1, content: [
@@ -327,7 +349,8 @@ for f in "$run_dir"/jira-actions/*.jsonl; do
             {type: "orderedList", content:
               [.questions[] | {type: "listItem", content: [{type: "paragraph", content: [(. | t)]}]}]},
             {type: "paragraph", content: [("Once answered, remove the \($label) label: the next run will pick it up or split it into smaller tickets." | t)]}
-          ]}' <<<"$line" >"$body_file"
+          ]}' <<<"$line" >"$tmp"
+        mv -f -- "$tmp" "$body_file"
 
         if dry; then
           jlog "DRY: ask $key — comment mentioning $(jq -r 'map(.name) | join(", ")' <<<"$mentions"), then label $hitl_label"
@@ -449,20 +472,20 @@ for f in "$run_dir"/jira-actions/*.jsonl; do
         body_file=$(jq -r '.body_file // empty' <<<"$line")
         mode=$(jq -r '.mode // "hitl"' <<<"$line")
         relates=$(jq -r '.relates_to // empty' <<<"$line")
-        if [[ -z "$title" ]] || ! inside_run_dir "$body_file"; then
-          jlog "REJECT create-slice: missing title or body_file outside the run dir"; continue
+        if [[ -z "$title" ]]; then jlog "REJECT create-slice: missing title"; continue; fi
+        if ! check_body_file "$body_file"; then
+          jlog "REJECT create-slice ($title): $(body_rejected "$body_file")"; continue
         fi
-        body_file=${body_file:A}
         if [[ -n "$relates" ]] && ! is_eligible "$relates"; then
           jlog "REJECT create-slice: relates_to $relates not eligible"; continue
         fi
         [[ "$mode" == "afk" ]] && flag="--afk" || flag="--hitl"
         if [[ "${PAPERCUTS_DRY_JIRA:-0}" == "1" ]]; then
-          jlog "DRY: thomctl issue create --parent $PC_TRACKER_PARENT --title '$title' -f $body_file $flag (then link relates-to ${relates:-none})"
+          jlog "DRY: thomctl issue create --parent $PC_TRACKER_PARENT --title '$title' -f $body_path $flag (then link relates-to ${relates:-none})"
           continue
         fi
         new=$(thomctl issue create --parent "$PC_TRACKER_PARENT" --title "$title" \
-                -f "$body_file" $flag --json 2>/dev/null | jq -r '.key // empty')
+                -f "$body_path" $flag --json 2>/dev/null | jq -r '.key // empty')
         if [[ -n "$new" ]]; then
           jlog "OK create-slice $new ($title)"
           mark_applied "$id"
