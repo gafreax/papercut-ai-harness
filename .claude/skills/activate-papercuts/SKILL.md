@@ -28,7 +28,9 @@ Ask only for what you cannot detect. Detect the rest and confirm it.
 **Tracker** — `jira`, `linear`, `trello`, `github-issues`, or something new.
 - `jira` and `linear` are implemented; the others are skeletons in `trackers/`.
   Linear also needs `tracker.scope.team` (the team key) and uses only
-  `tracker.owner.tracker_email` for the owner. If the
+  `tracker.owner.tracker_email` for the owner; set `tracker.linear_version`
+  to the installed `linear --version` and run `brew pin linear`, and use
+  `trackers/linear.sh auth-check` as the preflight test. If the
   user needs one of those, say plainly that it must be written first, and offer
   to write it against the contract in `trackers/README.md`.
 - What to mine: a parent/epic key, a label, or both. Ask which, then **verify it

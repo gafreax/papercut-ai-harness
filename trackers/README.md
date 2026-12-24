@@ -131,7 +131,14 @@ are not used. Status names are the team's workflow state names, verbatim
   its working directory, and a `.env` there can point it, API key included,
   at another host. It runs from an empty directory under
   `~/.local/state/papercuts/`, with `.env` loading off and an environment
-  rebuilt from scratch; `gh` likewise, keeping only its own token.
+  rebuilt from scratch; `gh` likewise, keeping only its own token. The
+  adapter refuses to start if a `.env`, `.linear.toml`, `linear.toml` or
+  `.git` could configure the CLI there. `linear.sh auth-check` checks the
+  login the same way: use it in the preflight check and nowhere call
+  `linear` directly.
+- The CLI version is pinned: set `tracker.linear_version` to the exact
+  `linear --version`, and run `brew pin linear` so Homebrew does not upgrade
+  it behind your back. Any other version stops the adapter; unset only warns.
 - Every failed CLI call is logged as one `ERROR system=… verb=… key=… exit=…
   category=… stderr=…` line, using the exit codes `linear --help` documents
   (4 login rejected, 5 unreachable or rate limited, …), and FAIL/REJECT lines
@@ -147,18 +154,22 @@ are not used. Status names are the team's workflow state names, verbatim
   `updatedAt` and its newest comment, because a comment does not change
   `updatedAt` in Linear and a human reply must unpark the item.
 - Agent-written text (comments, `ask` questions, slice titles and bodies) that
-  links a Linear profile, in any case or encoding, is rejected: in Linear
-  Markdown that link notifies the person. The only mentions are the ones
-  `ask` adds itself.
+  links a Linear profile is rejected: in Linear Markdown that link notifies
+  the person. The check decodes percent-escapes and HTML entities, refuses
+  look-alike characters in the host and `<user …>` tags, and then looks for
+  a `profiles` path segment under `linear.app`; an issue whose slug contains
+  "profiles" passes. The only mentions are the ones `ask` adds itself.
 - `create-slice` needs `relates_to`. With `scope.parent` the slice is a
   sub-issue of that parent, related to `relates_to`; with a label scope only,
   a sub-issue of `relates_to`. It carries `scope.label`; mode `hitl`, the
   default, also gets the first `exclude_labels` entry. The CLI prints no key,
   so creation is confirmed by the parent's new child.
 - A comment is confirmed by finding its text among the new comments, not by a
-  count. When a read-back itself fails, the action is `UNKNOWN`: recorded in
-  `jira-actions.unknown` and held from automatic retry until a human has
-  checked the item and deleted the line.
+  count. Every write is preceded by a read: if the item cannot be read,
+  nothing is written. When the write reported success but its read-back
+  fails, the action is `UNKNOWN`: recorded in `jira-actions.unknown` and
+  held from automatic retry until a human has checked the item and deleted
+  the line. A write that itself failed stays a retryable FAIL.
 - `ask` adds the label with `--add-label`, never `--label`, which replaces the
   whole set.
 - `tests/linear-adapter.sh` covers the contract against `linear` and `gh`

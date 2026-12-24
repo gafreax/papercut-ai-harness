@@ -216,7 +216,9 @@ fi
 required=(claude git gh jq)
 case "$TRACKER_KIND" in
   jira)   required+=(thomctl acli); tracker_auth_check="acli jira auth status" ;;
-  linear) required+=(linear);       tracker_auth_check="linear --no-input auth whoami" ;;
+  # Through the adapter, so the check runs where and how the adapter runs
+  # the CLI (never with a .env from the current directory).
+  linear) required+=(linear);       tracker_auth_check="zsh $HARNESS_DIR/trackers/linear.sh auth-check" ;;
   *)      tracker_auth_check="" ;;
 esac
 for bin in $required; do
@@ -237,6 +239,8 @@ export PC_TRACKER_PARENT="$(cfg '.tracker.scope.parent')"
 export PC_TRACKER_LABEL="$(cfg '.tracker.scope.label')"
 # Linear scopes by team as well as by label or parent; other trackers ignore it.
 export PC_TRACKER_TEAM="$(cfg '.tracker.scope.team')"
+# Linear only: the CLI version the adapter accepts (unset: a warning).
+export PC_LINEAR_VERSION="$(cfg '.tracker.linear_version')"
 export PC_TRACKER_USER="$(cfg '.tracker.owner.tracker_user')"
 export PC_TRACKER_EMAIL="$(cfg '.tracker.owner.tracker_email')"
 # Needed only by `ask`: a mention is addressed by account id, not by name.

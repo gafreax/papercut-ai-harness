@@ -23,6 +23,8 @@
       "team": null,
       "$team": "Linear only, required there: the team key (e.g. ABC). The scope is that team plus label and/or parent (its sub-issues)."
     },
+    "linear_version": null,
+    "$linear_version": "Linear only: the exact `linear --version` the adapter accepts, e.g. \"4.3.0\". The adapter reads the CLI's JSON to build the authorisation list, so it refuses to run with any other version; null only warns. Pair it with `brew pin linear`, and update both after checking a new release.",
     "owner": {
       "$comment": "Who the work is for. Used to filter eligible items and to assign.",
       "tracker_user": "your.name",
@@ -141,7 +143,7 @@
     "$comment": "Credentials only a human can renew (a cloud login under a session length policy expires daily). Each check's `test` exits 0 while the credential is valid; `fix` is what the notification tells the human to run. The runner checks them before any project starts: if one has expired it notifies and waits for the login, then starts by itself. install.sh also schedules a check-only job at login and at warn_at, so the login can happen before the run. An empty list turns all of this off.",
     "checks": [],
     "$checks_example_linear": [
-      { "name": "Linear CLI login", "test": "linear --no-input auth whoami >/dev/null 2>&1", "fix": "linear auth login" }
+      { "name": "Linear CLI login", "test": "zsh \"$PAPERCUTS_HARNESS_DIR/trackers/linear.sh\" auth-check >/dev/null 2>&1", "fix": "linear auth login" }
     ],
     "$checks_example": [
       { "name": "Cloud credentials", "test": "gcloud auth application-default print-access-token >/dev/null", "fix": "gcloud auth application-default login", "issued_file": "~/.config/gcloud/application_default_credentials.json", "max_age_hours": 22, "unless": "zsh \"$PAPERCUTS_HARNESS_DIR/bin/offline-probe.sh\" --install 'HUSKY=0 mise exec -- pnpm install --frozen-lockfile --offline || HUSKY=0 mise exec -- pnpm install --frozen-lockfile' ~/Workspace/my-app" }

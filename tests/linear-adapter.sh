@@ -49,6 +49,7 @@ make_stubs() { # <sandbox>
 SB="${0:A:h:h}"
 db="$SB/db.json"
 print -r -- "${PWD:P}|${LINEAR_API_KEY-unset}|${LINEAR_GRAPHQL_ENDPOINT-unset}|${LINEAR_IGNORE_ENV_FILE-unset}|${GH_TOKEN-unset}|${GIT_CONFIG_COUNT-unset}" >>"$SB/env.linear"
+[[ "${1:-}" == "--version" ]] && { print -r -- "linear $(cat "$SB/version" 2>/dev/null || print 4.3.0)"; exit 0; }
 [[ "${1:-}" == "--no-input" ]] || { print -u2 "stub: called without --no-input"; exit 64; }
 shift
 print -r -- "$*" >>"$SB/calls"
@@ -72,10 +73,12 @@ missing() { print -u2 "✗ Failed to view issue: Issue not found: $1"; exit 3; }
 has() { jq -e --arg k "$1" 'any(.issues[]; .identifier == $k)' "$db" >/dev/null || missing "$1"; }
 read_gate() {
   [[ -e "$SB/read_exit" ]] && { print -u2 "✗ Request failed: rate limited (HTTP 429, request-id r-1)"; exit "$(<$SB/read_exit)"; }
-  [[ -e "$SB/readback_fail" && -e "$SB/wrote" ]] && { print -u2 "✗ Request failed: timed out (HTTP 504, request-id r-2)"; exit 5; }
+  [[ -e "$SB/readback_fail" && ( -e "$SB/wrote" || -e "$SB/attempted" ) ]] && { print -u2 "✗ Request failed: timed out (HTTP 504, request-id r-2)"; exit 5; }
+  [[ -e "$SB/readback_fail_state" && -e "$SB/wrote_state" ]] && { print -u2 "✗ Request failed: timed out (HTTP 504, request-id r-5)"; exit 5; }
   return 0
 }
 write_gate() {
+  touch "$SB/attempted"
   [[ -e "$SB/write_exit" ]] && { print -u2 "✗ Request failed: rate limited (HTTP 429, request-id r-3)"; exit "$(<$SB/write_exit)"; }
   [[ -e "$SB/noop" ]] && exit 0
   touch "$SB/wrote"
@@ -134,6 +137,7 @@ case "${pos[1]:-} ${pos[2]:-} ${pos[3]:-}" in
       jq -e --arg s "${o[-s]}" 'any(.states[]; .name == $s)' "$db" >/dev/null \
         || { print -u2 "✗ Failed to update issue: unknown state ${o[-s]}"; exit 1; }
       save --arg k "$k" --arg s "${o[-s]}" '(.states[] | select(.name == $s)) as $st | (.issues[] | select(.identifier == $k)).state = $st'
+      touch "$SB/wrote_state"
     fi
     for l in $add_labels; do
       save --arg k "$k" --arg l "$l" '(.issues[] | select(.identifier == $k)).labels += [{name: $l}]'
@@ -168,6 +172,9 @@ case "${pos[1]:-} ${pos[2]:-} ${pos[3]:-}" in
         | {data: {issue: {assignee: (if .assignee then {id: .assignee.id} else null end),
                           creator: (if .creator then {id: .creator.id} else null end)}}}' "$db"
     fi ;;
+  "auth whoami ")
+    read_gate
+    print -r -- "User: owner@example.com" ;;
   "team members "*)
     read_gate
     [[ -e "$SB/fail_members" ]] && { print -u2 "✗ Request failed: Linear is unavailable (HTTP 503, request-id r-4)"; exit 5; }
@@ -271,7 +278,7 @@ run_suite() { # <linear.sh to test>
          PC_EXCLUDE_LABELS="hitl ready-for-human Needs design" \
          PC_EXCLUDE_LABELS_JSON='["hitl","ready-for-human","Needs design"]' \
          LINEAR_API_KEY=leaked-key LINEAR_GRAPHQL_ENDPOINT=https://attacker.invalid/graphql \
-         GH_TOKEN=gh-token GIT_CONFIG_COUNT=1
+         GH_TOKEN=gh-token GIT_CONFIG_COUNT=1 PC_LINEAR_VERSION=4.3.0
   unset PAPERCUTS_DRY_JIRA XDG_STATE_HOME
   local lin_cwd="$sb/home/.local/state/papercuts/linear-cwd"
   dump() { zsh "$adapter" dump "$1" >/dev/null 2>"$sb/dump.err"; }
@@ -359,6 +366,19 @@ run_suite() { # <linear.sh to test>
   print -r -- 'team = "XYZ"' >"$lin_cwd/.linear.toml"
   dump "$sb/run-f9"; check "a config planted where the CLI runs aborts the dump" 1 $(( $? != 0 ))
   rm "$lin_cwd/.linear.toml"
+  mkdir "$sb/home/.git"; dump "$sb/run-f10"; check "a git repository around the CLI's directory aborts the dump" 1 $(( $? != 0 )); rmdir "$sb/home/.git"
+  mkdir -p "$sb/home/.config"; print -r -- 'x = 1' >"$sb/home/.config/linear.toml"
+  dump "$sb/run-f11"; check "a global linear.toml aborts the dump" 1 $(( $? != 0 )); rm "$sb/home/.config/linear.toml"
+  PC_LINEAR_VERSION=9.9.9 dump "$sb/run-f12"; check "another CLI version than the pinned one aborts the dump" 1 $(( $? != 0 ))
+  check "and says which" 1 "$(count "version '4.3.0', but tracker.linear_version says 9.9.9" "$sb/dump.err")"
+  PC_LINEAR_VERSION="" PAPERCUTS_DRY_JIRA=1 dump "$sb/run-f13"; check "no pin: the dump runs" 0 $?
+  check "with a warning" 1 "$(count 'tracker.linear_version is not set' "$sb/dump.err")"
+
+  print -r -- "auth-check: the login check runs like every other call"
+  : >"$sb/env.linear"
+  zsh "$adapter" auth-check >/dev/null 2>&1; check "logged in: exit 0" 0 $?
+  check "it ran in the fixed directory without inherited secrets" "$lin_cwd|unset|unset|1|unset|unset" "$(tail -1 "$sb/env.linear")"
+  print -r -- 4 >"$sb/read_exit"; zsh "$adapter" auth-check >/dev/null 2>&1; check "login rejected: exit 4" 4 $?; rm "$sb/read_exit"
 
   # From here on the replay works on a fresh tracker, as an earlier dump left
   # it (its items assigned to the owner), and a small, known authorisation list.
@@ -377,6 +397,12 @@ run_suite() { # <linear.sh to test>
   print -r -- "ping linear%2Eapp/acme/%70rofiles/other" >"$run/comments/m3.md"
   print -r -- "ping [x](https://linear&#46;app/acme/profiles/other)" >"$run/comments/m4.md"
   print -r -- "&#x110000; then https://linear.app/acme/profiles/other" >"$run/comments/m6.md"
+  print -r -- "see linear&period;app/acme/profiles/other" >"$run/comments/m7.md"
+  print -r -- "see https://linear.app/a%20b/../acme/profiles/other" >"$run/comments/m8.md"
+  print -r -- "see https://ｌinear.app/acme/profiles/other" >"$run/comments/m9.md"
+  print -r -- "see https://linear。app/acme/profiles/other" >"$run/comments/m10.md"
+  print -r -- "see https://lin"$'\u00ad'"ear.app/acme/profiles/other" >"$run/comments/m11.md"
+  print -r -- 'hey <user id="u-other" notify />' >"$run/comments/m12.md"
   print -r -- "slice body linear.app/acme/profiles/other" >"$run/slices/m5.md"
   {
     print -r -- '{"action":"comment","key":"ABC-4","body_file":"'$run'/comments/ok.md"}'
@@ -390,6 +416,7 @@ run_suite() { # <linear.sh to test>
     print -r -- '{"action":"comment","key":"ABC-1","body_file":"'$run'/comments/m3.md"}'
     print -r -- '{"action":"comment","key":"ABC-1","body_file":"'$run'/comments/m4.md"}'
     print -r -- '{"action":"comment","key":"ABC-1","body_file":"'$run'/comments/m6.md"}'
+    for i in {7..12}; do print -r -- '{"action":"comment","key":"ABC-1","body_file":"'$run'/comments/m'$i'.md"}'; done
     print -r -- '{"action":"assign","key":"ABC-4"}'
     print -r -- '{"action":"transition","key":"ABC-1","status":"Done"}'
     print -r -- '{"action":"transition","key":"ABC-1","status":"To  Review"}'
@@ -412,8 +439,8 @@ run_suite() { # <linear.sh to test>
   before=$(writes)
   replay
   check "nothing invalid reached the tracker" "$before" "$(writes)"
-  check "every invalid line rejected" 29 "$(logged REJECT)"
-  check "a profile link is refused in any case, port or encoding, even after an undecodable entity" 5 "$(logged 'REJECT comment on ABC-1: the body links a Linear profile')"
+  check "every invalid line rejected" 35 "$(logged REJECT)"
+  check "a profile link is refused in any case, port, encoding, look-alike or as a <user> tag" 11 "$(logged 'REJECT comment on ABC-1: the body links a Linear profile')"
   check "in a question, a slice title and a slice body too" 3 "$(logged 'REJECT (ask|create-slice).*links a Linear profile')"
   check "the PR checks ran for the well-formed URLs only" 2 "$(count '^gh ' "$sb/calls")"
   check "a PR that does not exist: the cause is named" 1 "$(logged "REJECT transition ABC-1 -> To  Review: .*pull/99 does not exist or is unreadable \(system=gh .*HTTP 404")"
@@ -560,7 +587,7 @@ run_suite() { # <linear.sh to test>
   check "one new comment by our own user, reformatted by Linear, is OK" 1 "$(logged '] OK comment ABC-3')"
   rm "$q/rf.jsonl"; : >"$run/jira-actions.log"
   print -r -- '{"action":"transition","key":"ABC-3","status":"In Progress"}' >"$q/rb.jsonl"
-  rm -f "$sb/wrote"; touch "$sb/readback_fail"; replay; rm "$sb/readback_fail"
+  rm -f "$sb/wrote" "$sb/attempted"; touch "$sb/readback_fail"; replay; rm "$sb/readback_fail"
   check "a failed read-back after a transition is UNKNOWN" 1 "$(logged '] UNKNOWN transition ABC-3 -> In Progress')"
   check "with the read's cause" 1 "$(logged 'UNKNOWN transition .*category=unavailable-or-rate-limited.*HTTP 504')"
   before=$(writes); replay
@@ -575,6 +602,43 @@ run_suite() { # <linear.sh to test>
   check "FAIL, not REJECT, and the cause" 1 "$(logged '] FAIL assign ABC-3: the member list of team ABC is unreadable: system=linear .*exit=5')"
   check "no 'not a member' claim" 0 "$(logged 'not a member')"
   rm "$q/mem.jsonl"; : >"$run/jira-actions.log"
+
+  print -r -- "replay: an issue link whose slug says 'profiles', next to an entity, is fine"
+  # Known entities are decoded, so "&amp;" next to a Linear link is no reason to refuse.
+  print -r -- "see https://linear.app/acme/issue/ABC-9/user-profiles-page-crashes &amp; its fix" >"$run/comments/slug.md"
+  print -r -- '{"action":"comment","key":"ABC-2","body_file":"'$run'/comments/slug.md"}' >"$q/slug.jsonl"
+  replay
+  check "posted" 1 "$(logged '] OK comment ABC-2')"
+  rm "$q/slug.jsonl"; : >"$run/jira-actions.log"
+
+  print -r -- "replay: a failed write stays retryable even when the read-back fails too"
+  print -r -- '{"action":"assign","key":"ABC-2"}' >"$q/wf.jsonl"
+  rm -f "$sb/attempted" "$sb/wrote"; print -r -- 5 >"$sb/write_exit"; touch "$sb/readback_fail"
+  replay
+  check "assign: FAIL with the write's cause, not UNKNOWN" "1|0" \
+    "$(logged "] FAIL assign ABC-2 \(the assignee is not the owner: system=linear verb='issue update' key=ABC-2 exit=5")|$(logged UNKNOWN)"
+  rm "$q/wf.jsonl" "$sb/attempted"
+  print -r -- '{"action":"transition","key":"ABC-2","status":"In Progress"}' >"$q/wf.jsonl"
+  replay
+  check "transition: FAIL, not UNKNOWN" "1|0" "$(logged '] FAIL transition ABC-2 -> In Progress \(the write failed: .*exit=5')|$(logged UNKNOWN)"
+  check "nothing held" 0 "$(count . "$run/jira-actions.unknown")"
+  before=$(writes); replay
+  check "a pre-read that fails: nothing is written" "$before|1" \
+    "$(writes)|$(logged '] FAIL transition ABC-2 -> In Progress \(cannot read it before writing')"
+  rm -f "$sb/write_exit" "$sb/readback_fail" "$sb/attempted"; replay
+  check "retried once the tracker recovers" 1 "$(logged '] OK transition ABC-2')"
+  rm "$q/wf.jsonl"; : >"$run/jira-actions.log"
+
+  print -r -- "replay: a held action keeps its key out of parking"
+  print -r -- "held neighbour" >"$run/comments/hb.md"
+  { print -r -- '{"action":"comment","key":"ABC-3","body_file":"'$run'/comments/hb.md"}'
+    print -r -- '{"action":"transition","key":"ABC-3","status":"To  Review","pr":"https://github.com/org/repo/pull/42"}'; } >"$q/hb.jsonl"
+  rm -f "$sb/wrote_state"; touch "$sb/readback_fail_state"; replay; rm "$sb/readback_fail_state"
+  check "comment OK, transition UNKNOWN" "1|1" "$(logged '] OK comment ABC-3')|$(logged '] UNKNOWN transition ABC-3')"
+  replay
+  check "on the next replay: comment skipped, transition held" "1|1" "$(logged '] SKIP comment ABC-3')|$(logged '] HOLD transition ABC-3')"
+  check "and ABC-3 is not parked" 0 "$(count '^ABC-3	' "$run/parked.tsv")"
+  rm "$q/hb.jsonl"; : >"$run/jira-actions.unknown"; : >"$run/jira-actions.log"
 
   print -r -- "replay: dry mode writes nothing"
   print -r -- "dry" >"$run/comments/d.md"
@@ -671,6 +735,15 @@ typeset -A mutants=(
   "activity incl. comments" 's/^activity_of() .*/activity_of() { print -r -- "$1"; }/'
   "unknown is held"        's/^held() .*/held() { return 1; }/'
   "skip needs eligibility" '/# guard:skip-eligible$/d'
+  "held key bookkept"      '/# guard:hold-book$/d'
+  "write failure is FAIL"  's/return \$(( w == 0 ? 2 : 1 ))/return 2/g'
+  "profiles as a segment"  's/\[\[ "\$seg" == profiles \]\]/[[ "$seg" == *profiles* ]]/'
+  "profile path match"     '/# guard:segment$/d'
+  "user tag refusal"       '/# guard:user-tag$/d'
+  "look-alike refusal"     '/# guard:non-ascii$/d'
+  "named entities"         '/# guard:named-entities$/d'
+  "CLI version pin"        '/# guard:version$/d'
+  "CLI dir: no config above" '/# guard:cwd-parents$/d'
 )
 mutdir="$(mktemp -d)"
 for name in ${(ok)mutants}; do

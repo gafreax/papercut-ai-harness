@@ -6,12 +6,15 @@
 # runner and never inside the agent sandbox. Every call passes --no-input, so
 # a missing value fails instead of waiting for a prompt nobody will answer.
 #
-# Invoked as: linear.sh dump <run_dir> | linear.sh replay <run_dir>
+# Invoked as: linear.sh dump <run_dir> | linear.sh replay <run_dir> | linear.sh auth-check
+# (auth-check: is the CLI logged in? Run the way every other call runs, so a
+# preflight check cannot be steered by a .env either.)
 # Configuration arrives through the environment, exported by bin/papercuts-daily.sh:
 #   PC_TRACKER_TEAM (required), PC_TRACKER_LABEL, PC_TRACKER_PARENT,
 #   PC_TRACKER_EMAIL (the owner: Linear identifies people by email),
 #   PC_EXCLUDE_LABELS_JSON (JSON array; PC_EXCLUDE_LABELS, space separated, is
-#   the fallback), PC_STATUS_IN_PROGRESS, PC_STATUS_IN_REVIEW, PC_REPO
+#   the fallback), PC_STATUS_IN_PROGRESS, PC_STATUS_IN_REVIEW, PC_REPO,
+#   PC_LINEAR_VERSION (optional: the only CLI version accepted)
 #
 # Exit status of `dump`: 0, or 4 when Linear rejected the login, 5 when it
 # could not be reached or rate limited the request, 1 for anything else — so
@@ -24,13 +27,16 @@ zmodload -F zsh/stat b:zstat
 verb="${1:-}"
 run_dir="${2:-}"
 
-[[ -n "$verb" && -n "$run_dir" ]] || { print -r -- "usage: linear.sh <dump|replay> <run_dir>" >&2; exit 2; }
-[[ -d "$run_dir" ]] || mkdir -p "$run_dir" || exit 1
-run_dir="${run_dir:P}"
-
-[[ -n "${PC_TRACKER_TEAM:-}" ]] || { print -r -- "linear.sh: tracker.scope.team is not set (the team key, e.g. ABC)" >&2; exit 1; }
-[[ -n "${PC_TRACKER_LABEL:-}${PC_TRACKER_PARENT:-}" ]] \
-  || { print -r -- "linear.sh: set tracker.scope.label or tracker.scope.parent, or the whole team is in scope" >&2; exit 1; }
+usage() { print -r -- "usage: linear.sh <dump|replay> <run_dir> | linear.sh auth-check" >&2; exit 2; }
+case "$verb" in
+  auth-check) run_dir="" ;;
+  dump|replay)
+    [[ -n "$run_dir" ]] || usage
+    [[ -d "$run_dir" ]] || mkdir -p "$run_dir" || exit 1
+    run_dir="${run_dir:P}" ;;
+  *) [[ -n "$verb" && -n "$run_dir" ]] || usage
+     print -r -- "linear.sh: unknown verb '$verb'" >&2; exit 2 ;;
+esac
 
 # The log, the ledgers and parked.tsv are written by the replay into a
 # directory the agents could write to: refuse to start, before anything is
@@ -63,10 +69,19 @@ mkdir -p "$LIN_CWD" && chmod 700 "$STATE_DIR" "$LIN_CWD" 2>/dev/null
 if [[ -L "$LIN_CWD" || ! -d "$LIN_CWD" || -n "$(ls -A "$LIN_CWD" 2>/dev/null)" ]]; then
   print -r -- "linear.sh: $LIN_CWD must be an empty directory (it is where the CLI runs, so nothing may configure it)" >&2; exit 1
 fi
-for d in "$LIN_CWD" "${LIN_CWD:h}" "${LIN_CWD:h:h}" "${LIN_CWD:h:h:h}" "$HOME"; do
-  for f in .env .linear.toml; do
-    [[ -e "$d/$f" ]] && { print -r -- "linear.sh: $d/$f would configure the CLI; remove it" >&2; exit 1; }
+# Nothing above it may configure the CLI either: no .env or .linear.toml in
+# any parent, no linear.toml where the CLI might look for a global one, and
+# no git repository around it (the CLI reads repository settings).
+d="$LIN_CWD"
+while :; do
+  for f in .env .linear.toml .git; do
+    [[ -e "$d/$f" || -L "$d/$f" ]] && { print -r -- "linear.sh: $d/$f could configure the CLI; remove it" >&2; exit 1; }  # guard:cwd-parents
   done
+  [[ "$d" == / ]] && break
+  d="${d:h}"
+done
+for f in "$LIN_CWD/linear.toml" "$LIN_CWD/.config/linear.toml" "$HOME/linear.toml" "$HOME/.config/linear.toml"; do
+  [[ -e "$f" || -L "$f" ]] && { print -r -- "linear.sh: $f could configure the CLI; remove it" >&2; exit 1; }
 done
 LIN_TMP=$(mktemp -d "$STATE_DIR/run.XXXXXX") || exit 1
 trap 'rm -rf "$LIN_TMP"' EXIT
@@ -123,6 +138,25 @@ die() {
   case "$rc" in 4|5) exit "$rc" ;; *) exit 1 ;; esac
 }
 
+# The CLI's output is the authorisation list's only source, so its version is
+# pinned: tracker.linear_version (PC_LINEAR_VERSION) is the only one accepted.
+# Pair it with `brew pin linear`, so an upgrade is a decision, not a surprise.
+cli_version=$( ( cd "$LIN_CWD" && env -i "${LIN_ENV[@]}" linear --version ) 2>/dev/null | awk '{print $NF}')
+if [[ -n "${PC_LINEAR_VERSION:-}" ]]; then
+  [[ "$cli_version" == "$PC_LINEAR_VERSION" ]] || { print -r -- "linear.sh: the linear CLI is version '${cli_version:-unknown}', but tracker.linear_version says $PC_LINEAR_VERSION; refusing to run (install that version, or update the config after checking the new one)" >&2; exit 1; }  # guard:version
+else
+  print -r -- "linear.sh: warning: tracker.linear_version is not set; running with linear ${cli_version:-unknown} unchecked" >&2
+fi
+
+if [[ "$verb" == auth-check ]]; then
+  lin auth whoami >/dev/null
+  exit $?
+fi
+
+[[ -n "${PC_TRACKER_TEAM:-}" ]] || { print -r -- "linear.sh: tracker.scope.team is not set (the team key, e.g. ABC)" >&2; exit 1; }
+[[ -n "${PC_TRACKER_LABEL:-}${PC_TRACKER_PARENT:-}" ]] \
+  || { print -r -- "linear.sh: set tracker.scope.label or tracker.scope.parent, or the whole team is in scope" >&2; exit 1; }
+
 # One issue as `issue view` returns it, without comments.
 item_json() { lin issue view "$1" --json --no-comments --no-download --no-pager; }
 
@@ -168,8 +202,10 @@ item_creator_id() { local p; p=$(item_people "$1") || return 1; jq -r '.creator.
 
 landed() { [[ -n "$2" && "$1" == "$2" ]]; }
 # Assign to the owner and confirm by reading back: 0 landed, 1 did not, 2 the
-# read-back failed. Used by the dump and by the `assign` verb.
-assign_owner() { local now; lin issue update "$1" --assignee "$PC_TRACKER_EMAIL" >/dev/null; now=$(item_assignee_id "$1") || return 2; landed "$OWNER_ID" "$now"; }
+# write reported success but the read-back failed (unknown). A failed write
+# whose read-back also fails is 1: retryable. WRITE_CAUSE keeps the write's
+# own error. Used by the dump and by the `assign` verb.
+assign_owner() { local now w; clear_err; lin issue update "$1" --assignee "$PC_TRACKER_EMAIL" >/dev/null; w=$?; WRITE_CAUSE=$(cause 'the CLI reported no error'); now=$(item_assignee_id "$1") || return $(( w == 0 ? 2 : 1 )); landed "$OWNER_ID" "$now"; }
 
 # Excluded labels: a JSON array, because a Linear label can contain spaces.
 EXCLUDE_JSON="${PC_EXCLUDE_LABELS_JSON:-}"
@@ -310,10 +346,6 @@ fi
 # --------------------------------------------------------------------------
 # replay
 # --------------------------------------------------------------------------
-if [[ "$verb" != "replay" ]]; then
-  print -r -- "linear.sh: unknown verb '$verb'" >&2
-  exit 2
-fi
 
 [[ -f "$run_dir/eligible.txt" ]] || { print -r -- "linear.sh: no eligible.txt in $run_dir" >&2; exit 1; }
 
@@ -378,19 +410,45 @@ own_write() {
 # does not need to.
 # ---------------------------------------------------------------------------
 has_profile_link() {
-  local s="$1" prev
-  # Only ASCII code points are decoded: the pattern is ASCII, and decoding
-  # anything else can yield bytes a regex refuses — which would read as "no
-  # link". The match is a glob, which works on any bytes.
-  repeat 3; do
+  local s="$1" prev tok ascii rest seg
+  local -a segs
+  # Decode until nothing changes: percent-escapes, numeric and named HTML
+  # entities. Only ASCII code points are decoded (the pattern is ASCII, and
+  # anything else can produce bytes a matcher refuses); unknown named
+  # entities near "linear" are refused below rather than guessed.
+  repeat 5; do
     prev="$s"
     s=${s//(#b)%([0-7][0-9A-Fa-f])/${(#):-0x$match[1]}}
     s=${s//(#b)\&\#[xX]0#([0-7][0-9A-Fa-f]|[0-9A-Fa-f])\;/${(#):-0x$match[1]}}
     s=${s//(#b)\&\#0#([0-9]|[1-9][0-9]|1[01][0-9]|12[0-7])\;/${(#)match[1]}}
+    s=${s//(#i)\&period\;/.}; s=${s//(#i)\&sol\;//}; s=${s//(#i)\&colon\;/:}; s=${s//(#i)\&tab\;/ }; s=${s//(#i)\&newline\;/ }; s=${s//(#i)\&amp\;/&}; s=${s//(#i)\&num\;/#}; s=${s//(#i)\&percnt\;/%}; s=${s//(#i)\&lt\;/<}; s=${s//(#i)\&gt\;/>}  # guard:named-entities
     [[ "$s" == "$prev" ]] && break
   done
   s="${(L)s//\\/}"
-  [[ "$s" == *linear.app[^[:space:]]#profiles* ]]
+  # A user mention written as a tag notifies just the same.
+  [[ "$s" == *'<user'* ]] && return 0  # guard:user-tag
+  [[ "$s" == *\&[a-z0-9]##\;* && "${s//[[:space:]]/}" == *linear* ]] && return 0
+  # Look-alikes: a fullwidth letter, an ideographic full stop, a soft hyphen
+  # or a zero-width space inside a word that otherwise spells the host.
+  for tok in ${=s}; do
+    [[ "$tok" == *[^$'\x01'-$'\x7f']* ]] || continue
+    ascii="${tok//[^$'\x01'-$'\x7f']/}"
+    [[ "$ascii" == *linear* || "$ascii" == *.app* ]] && return 0  # guard:non-ascii
+  done
+  # Then the URL itself: host linear.app (any port), and a path segment that
+  # is exactly `profiles` (`/<org>/profiles/<user>`). Whitespace is dropped
+  # first, so `%20` or a tab cannot split it; an issue whose slug merely
+  # contains "profiles" is fine.
+  s="${s//[[:space:]]/}"
+  while [[ "$s" == *linear.app* ]]; do
+    rest="${s#*linear.app}"; s="$rest"
+    rest="${rest##:[0-9]#}"
+    [[ "$rest" == /* ]] || continue
+    rest="${rest%%[\)\]\>\<\"\'\?\#]*}"
+    segs=(${(s:/:)rest})
+    for seg in $segs; do [[ "$seg" == profiles ]] && return 0; done  # guard:segment
+  done
+  return 1
 }
 
 status_allowed() { [[ -n "$1" && ( "$1" == "${PC_STATUS_IN_PROGRESS:-}" || "$1" == "${PC_STATUS_IN_REVIEW:-}" ) ]]; }
@@ -422,9 +480,13 @@ NORMALISE='gsub("https?://[^[:space:]]+"; "") | gsub("[[:space:]]+"; " ") | sub(
 post_comment() { # <key> <file>
   local before after
   clear_err
+  local w
   before=$(item_comments "$1") || return 3
+  clear_err
   lin issue comment add "$1" --body-file "$2" --yes >/dev/null
-  after=$(item_comments "$1") || return 2
+  w=$?; WRITE_CAUSE=$(cause 'the CLI reported no error')
+  # A read-back that fails after a failed write is a failure, not a mystery.
+  after=$(item_comments "$1") || return $(( w == 0 ? 2 : 1 ))
   jq -n --argjson b "$before" --argjson a "$after" --rawfile body "$2" --arg me "$ME_ID" '
     ($b | map(.id)) as $old | [$a[] | select(.id as $i | $old | index($i) | not)] as $new
     | if ($new | length) == 0 then 1
@@ -461,6 +523,16 @@ unknown() { # <id> <what>
 # Keys this replay really commented on, and keys an agent queued work for:
 # see the end of the loop.
 typeset -A commented worked
+# Park bookkeeping for an action that is not executed now (already applied,
+# or held). Only an eligible key may enter it: parked.tsv is read by the
+# runner, and a ledger line is no authorisation.
+book() {
+  is_eligible "$2" || return 0  # guard:skip-eligible
+  case "$1" in
+    comment|ask) commented[$2]=1 ;;
+    assign|transition) worked[$2]=1 ;;
+  esac
+}
 : >"$run_dir/parked.tsv"
 
 setopt NULL_GLOB
@@ -476,17 +548,14 @@ for f in "$run_dir"/jira-actions/*.jsonl; do
     id=$(action_id "$line")
     if already_applied "$id"; then
       jlog "SKIP $action $key (already applied by an earlier replay of this run)"
-      # Only an eligible key may enter the park bookkeeping: parked.tsv is
-      # read by the runner, and a ledger line is no authorisation.
-      is_eligible "$key" || continue  # guard:skip-eligible
-      case "$action" in
-        comment|ask) commented[$key]=1 ;;
-        assign|transition) worked[$key]=1 ;;
-      esac
+      book "$action" "$key"
       continue
     fi
     if held "$id"; then
       jlog "HOLD $action $key: an earlier replay could not confirm it (see the UNKNOWN line); verify by hand and delete line $id from jira-actions.unknown to retry"
+      # Bookkept like a skip: a held transition still means work on the item,
+      # so a comment that did land must not get it parked.
+      book "$action" "$key"  # guard:hold-book
       continue
     fi
 
@@ -505,7 +574,7 @@ for f in "$run_dir"/jira-actions/*.jsonl; do
         post_comment "$key" "$post_file"
         case $? in
           0) jlog "OK comment $key"; mark_applied "$id"; commented[$key]=1 ;;
-          1) jlog "FAIL comment $key (no new comment: $(cause 'the CLI reported no error'))" ;;
+          1) jlog "FAIL comment $key (no new comment: $WRITE_CAUSE)" ;;
           3) jlog "FAIL comment $key (cannot read the comments before posting, so nothing was posted: $(cause))" ;;
           *) unknown "$id" "comment $key" ;;
         esac
@@ -562,7 +631,7 @@ for f in "$run_dir"/jira-actions/*.jsonl; do
         post_comment "$key" "$body_file"
         case $? in
           0) ;;
-          1) jlog "FAIL ask $key (no new comment: $(cause 'the CLI reported no error'))"; continue ;;
+          1) jlog "FAIL ask $key (no new comment: $WRITE_CAUSE)"; continue ;;
           3) jlog "FAIL ask $key (cannot read the comments before posting, so nothing was posted: $(cause))"; continue ;;
           *) unknown "$id" "ask $key"; continue ;;
         esac
@@ -591,12 +660,17 @@ for f in "$run_dir"/jira-actions/*.jsonl; do
         [[ -n "$OWNER_ID" ]] || { jlog "REJECT assign $key: ${PC_TRACKER_EMAIL:-tracker.owner.tracker_email} is not a member of team $PC_TRACKER_TEAM"; continue; }
         worked[$key]=1
         if dry; then jlog "DRY: assign $key to $PC_TRACKER_EMAIL"; continue; fi
+        # Read first: if the tracker cannot be read now, nothing is written,
+        # and a read-back failure later can be told apart from a write failure.
         clear_err
+        if ! item_assignee_id "$key" >/dev/null; then
+          jlog "FAIL assign $key (cannot read it before writing, so nothing was written: $(cause))"; continue
+        fi
         assign_owner "$key"
         case $? in
           0) jlog "OK assign $key -> owner"; mark_applied "$id" ;;
           2) unknown "$id" "assign $key" ;;
-          *) jlog "FAIL assign $key (the assignee is not the owner: $(cause 'the CLI reported no error'))" ;;
+          *) jlog "FAIL assign $key (the assignee is not the owner: $WRITE_CAUSE)" ;;
         esac
         ;;
 
@@ -638,12 +712,16 @@ for f in "$run_dir"/jira-actions/*.jsonl; do
 
         if dry; then jlog "DRY: transition $key -> $want"; continue; fi
         clear_err
-        was=$(item_status "$key")
+        if ! was=$(item_status "$key"); then
+          jlog "FAIL transition $key -> $want (cannot read it before writing, so nothing was written: $(cause))"; continue
+        fi
         clear_err
         lin issue update "$key" --state "$want" >/dev/null
+        wrc=$?
         update_cause=$(cause 'the CLI reported no error')
         if ! now=$(item_status "$key"); then
-          unknown "$id" "transition $key -> $want"
+          if (( wrc == 0 )); then unknown "$id" "transition $key -> $want"
+          else jlog "FAIL transition $key -> $want (the write failed: $update_cause; the read-back failed too)"; fi
         elif landed "$want" "$now"; then
           jlog "OK transition $key -> $want"
           mark_applied "$id"
@@ -691,9 +769,12 @@ for f in "$run_dir"/jira-actions/*.jsonl; do
         clear_err
         lin issue create --team "$PC_TRACKER_TEAM" --parent "$parent" --title "$title" \
           --description-file "$post_file" $labels --no-use-default-template --yes >/dev/null
+        wrc=$?
         create_cause=$(cause 'the CLI reported no error')
         if ! after=$(item_children "$parent"); then
-          unknown "$id" "create-slice ($title) under $parent"; continue
+          if (( wrc == 0 )); then unknown "$id" "create-slice ($title) under $parent"
+          else jlog "FAIL create-slice ($title): the create failed ($create_cause); the read-back failed too"; fi
+          continue
         fi
         new=$(print -r -- "$after" | grep -vxF -f <(print -r -- "$before") | grep . | head -1)
         if [[ -z "$new" ]]; then
