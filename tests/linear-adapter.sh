@@ -113,11 +113,15 @@ case "${pos[1]:-} ${pos[2]:-} ${pos[3]:-}" in
   "issue comment add")
     has "${pos[4]}"
     write_gate
-    ts=$(tick); body="$(<${o[--body-file]})"; [[ -e "$SB/mangle" ]] && body="mangled by the server"
+    ts=$(tick); body="$(<${o[--body-file]})"; author=u-owner
+    # reformat: Linear re-serialises our text. mangle: someone else's comment lands instead.
+    [[ -e "$SB/reformat" ]] && body="${body//
+/ }  (re-serialised)"
+    [[ -e "$SB/mangle" ]] && { body="mangled by the server"; author=u-other; }
     # A new comment does not change the issue's updatedAt, as in Linear.
-    save --arg k "${pos[4]}" --arg b "$body" --arg ts "$ts" \
-      '(.issues[] | select(.identifier == $k)).comments += [{id: "c-\($ts)", body: $b, createdAt: $ts, resolvedAt: null,
-         user: {name: "Olive Owner", displayName: "olive"}}]' ;;
+    save --arg k "${pos[4]}" --arg b "$body" --arg ts "$ts" --arg u "$author" \
+      '(.members[] | select(.id == $u) | {id, name, displayName}) as $user
+       | (.issues[] | select(.identifier == $k)).comments += [{id: "c-\($ts)", body: $b, createdAt: $ts, resolvedAt: null, user: $user}]' ;;
   "issue update "*)
     has "${pos[3]}"
     write_gate
@@ -234,8 +238,8 @@ make_db() { # <sandbox>
       else . end)),
     # As the real CLI: `name` is the full name, never the email.
     members: [
-      {id: "u-owner", name: "Olive Owner", displayName: "olive", email: "owner@example.com", url: $ou},
-      {id: "u-other", name: "Oscar Other", displayName: "oscar", email: "other@example.com", url: $xu}],
+      {id: "u-owner", name: "Olive Owner", displayName: "olive", email: "owner@example.com", url: $ou, isMe: true},
+      {id: "u-other", name: "Oscar Other", displayName: "oscar", email: "other@example.com", url: $xu, isMe: false}],
     states: [
       {name: "Backlog", type: "backlog"}, {name: "Todo", type: "unstarted"},
       {name: "In Progress", type: "started"}, {name: "To  Review", type: "started"},
@@ -372,6 +376,7 @@ run_suite() { # <linear.sh to test>
   print -r -- "PING HTTPS://LINEAR.APP:443/ACME/PROFILES/OTHER?X=1" >"$run/comments/m2.md"
   print -r -- "ping linear%2Eapp/acme/%70rofiles/other" >"$run/comments/m3.md"
   print -r -- "ping [x](https://linear&#46;app/acme/profiles/other)" >"$run/comments/m4.md"
+  print -r -- "&#x110000; then https://linear.app/acme/profiles/other" >"$run/comments/m6.md"
   print -r -- "slice body linear.app/acme/profiles/other" >"$run/slices/m5.md"
   {
     print -r -- '{"action":"comment","key":"ABC-4","body_file":"'$run'/comments/ok.md"}'
@@ -384,6 +389,7 @@ run_suite() { # <linear.sh to test>
     print -r -- '{"action":"comment","key":"ABC-1","body_file":"'$run'/comments/m2.md"}'
     print -r -- '{"action":"comment","key":"ABC-1","body_file":"'$run'/comments/m3.md"}'
     print -r -- '{"action":"comment","key":"ABC-1","body_file":"'$run'/comments/m4.md"}'
+    print -r -- '{"action":"comment","key":"ABC-1","body_file":"'$run'/comments/m6.md"}'
     print -r -- '{"action":"assign","key":"ABC-4"}'
     print -r -- '{"action":"transition","key":"ABC-1","status":"Done"}'
     print -r -- '{"action":"transition","key":"ABC-1","status":"To  Review"}'
@@ -406,8 +412,8 @@ run_suite() { # <linear.sh to test>
   before=$(writes)
   replay
   check "nothing invalid reached the tracker" "$before" "$(writes)"
-  check "every invalid line rejected" 28 "$(logged REJECT)"
-  check "a profile link is refused in any case, port or encoding" 4 "$(logged 'REJECT comment on ABC-1: the body links a Linear profile')"
+  check "every invalid line rejected" 29 "$(logged REJECT)"
+  check "a profile link is refused in any case, port or encoding, even after an undecodable entity" 5 "$(logged 'REJECT comment on ABC-1: the body links a Linear profile')"
   check "in a question, a slice title and a slice body too" 3 "$(logged 'REJECT (ask|create-slice).*links a Linear profile')"
   check "the PR checks ran for the well-formed URLs only" 2 "$(count '^gh ' "$sb/calls")"
   check "a PR that does not exist: the cause is named" 1 "$(logged "REJECT transition ABC-1 -> To  Review: .*pull/99 does not exist or is unreadable \(system=gh .*HTTP 404")"
@@ -548,6 +554,11 @@ run_suite() { # <linear.sh to test>
   before=$(writes); replay
   check "a later replay holds it: no second comment" "$before|1" "$(writes)|$(logged '] HOLD comment ABC-3')"
   rm "$q/mg.jsonl"; : >"$run/jira-actions.unknown"; : >"$run/jira-actions.log"
+  print -r -- "reformat me" >"$run/comments/rf.md"
+  print -r -- '{"action":"comment","key":"ABC-3","body_file":"'$run'/comments/rf.md"}' >"$q/rf.jsonl"
+  touch "$sb/reformat"; replay; rm "$sb/reformat"
+  check "one new comment by our own user, reformatted by Linear, is OK" 1 "$(logged '] OK comment ABC-3')"
+  rm "$q/rf.jsonl"; : >"$run/jira-actions.log"
   print -r -- '{"action":"transition","key":"ABC-3","status":"In Progress"}' >"$q/rb.jsonl"
   rm -f "$sb/wrote"; touch "$sb/readback_fail"; replay; rm "$sb/readback_fail"
   check "a failed read-back after a transition is UNKNOWN" 1 "$(logged '] UNKNOWN transition ABC-3 -> In Progress')"
@@ -616,6 +627,10 @@ run_suite() { # <linear.sh to test>
   rm "$run2/jira-actions.log"; ln "$sb/elsewhere/secret" "$run2/parked.tsv"
   zsh "$adapter" replay "$run2" >/dev/null 2>&1; check "a hard-linked parked.tsv aborts too" 1 $(( $? != 0 ))
   check "and is not truncated" "secret" "$(<"$sb/elsewhere/secret")"
+  rm "$run2/parked.tsv"; ln -s "$sb/elsewhere/log" "$run2/jira-actions.log"; touch "$sb/fail_members"
+  zsh "$adapter" replay "$run2" >/dev/null 2>&1; check "a planted log aborts before an early CLI error is logged" 1 $(( $? != 0 ))
+  rm "$sb/fail_members"
+  check "nothing was written through it" 0 "$(ls "$sb/elsewhere" | grep -c '^log$')"
 
   print -r -- "everywhere: the CLI never saw the agents' environment"
   check "every linear call of the whole suite ran in the fixed directory" 0 "$(grep -vc "^$lin_cwd|" "$sb/env.linear")"

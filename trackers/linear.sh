@@ -32,6 +32,17 @@ run_dir="${run_dir:P}"
 [[ -n "${PC_TRACKER_LABEL:-}${PC_TRACKER_PARENT:-}" ]] \
   || { print -r -- "linear.sh: set tracker.scope.label or tracker.scope.parent, or the whole team is in scope" >&2; exit 1; }
 
+# The log, the ledgers and parked.tsv are written by the replay into a
+# directory the agents could write to: refuse to start, before anything is
+# logged, if one of them is a symlink, not a regular file, or hard-linked.
+if [[ "$verb" == replay ]]; then
+  for f in jira-actions.log jira-actions.applied jira-actions.unknown parked.tsv; do
+    p="$run_dir/$f"
+    [[ -e "$p" || -L "$p" ]] || continue
+    [[ -L "$p" || ! -f "$p" || "$(zstat +nlink -- "$p" 2>/dev/null)" != 1 ]] && { print -r -- "linear.sh: $p is a symlink, not a regular file, or hard-linked; refusing to write to it" >&2; exit 1; }  # guard:own-files
+  done
+fi
+
 jlog() { print -r -- "[$(date +%H:%M:%S)] $*" | tee -a "$run_dir/jira-actions.log"; }
 dry() { [[ "${PAPERCUTS_DRY_JIRA:-0}" == "1" ]]; }
 
@@ -123,7 +134,7 @@ item_comments() {
   jq -ce '
     if type != "array" then error("not an array") else . end
     | sort_by(.createdAt)
-    | map({id, author: (.user.displayName // .user.name // .externalUser.name // .botActor.name // "unknown"),
+    | map({id, user_id: (.user.id // null), author: (.user.displayName // .user.name // .externalUser.name // .botActor.name // "unknown"),
            created: .createdAt, body: (.body // "")})' <<<"$raw" 2>/dev/null
 }
 
@@ -149,6 +160,8 @@ if ! MEMBERS=$(lin team members "$PC_TRACKER_TEAM" --json) || ! jq -e 'type == "
 fi
 member_field() { jq -r --arg by "$1" --arg v "$2" --arg f "$3" 'map(select(.[$by] == $v)) | .[0][$f] // empty' <<<"$MEMBERS"; }
 OWNER_ID=$(member_field email "${PC_TRACKER_EMAIL:-}" id)
+# The user this CLI is logged in as: the author of the comments it posts.
+ME_ID=$(jq -r 'map(select(.isMe == true)) | .[0].id // empty' <<<"$MEMBERS")
 item_people() { lin api 'query($id: String!) { issue(id: $id) { assignee { id } creator { id } } }' --variable "id=$1" | jq -ce '.data.issue // error("no issue")' 2>/dev/null; }
 item_assignee_id() { local p; p=$(item_people "$1") || return 1; jq -r '.assignee.id // ""' <<<"$p"; }
 item_creator_id() { local p; p=$(item_people "$1") || return 1; jq -r '.creator.id // ""' <<<"$p"; }
@@ -280,7 +293,7 @@ if [[ "$verb" == "dump" ]]; then
         status: .state.name, assignee: (.assignee.displayName // .assignee.name // null), labels: [.labels[]?.name],
         priority: ($pn[(.priority // 0) | tostring] // "None"), url,
         parent: (.parent.identifier // null), children: [.children[]?.identifier],
-        updated: .updatedAt, comments: ($c | map(del(.id)))}' <<<"$item" >"$run_dir/issues/$key.json" \
+        updated: .updatedAt, comments: ($c | map(del(.id, .user_id)))}' <<<"$item" >"$run_dir/issues/$key.json" \
       || die "could not write the dump of $key"
     upd=$(jq -r '.updatedAt // empty' <<<"$item")
     if [[ -n "$upd" ]]; then
@@ -304,14 +317,6 @@ fi
 
 [[ -f "$run_dir/eligible.txt" ]] || { print -r -- "linear.sh: no eligible.txt in $run_dir" >&2; exit 1; }
 
-# The log, the ledgers and parked.tsv are written by this replay into a
-# directory the agents could write to: refuse to start if one of them is a
-# symlink, not a regular file, or hard-linked elsewhere.
-for f in jira-actions.log jira-actions.applied jira-actions.unknown parked.tsv; do
-  p="$run_dir/$f"
-  [[ -e "$p" || -L "$p" ]] || continue
-  [[ -L "$p" || ! -f "$p" || "$(zstat +nlink -- "$p" 2>/dev/null)" != 1 ]] && { print -r -- "linear.sh: $p is a symlink, not a regular file, or hard-linked; refusing to write to it" >&2; exit 1; }  # guard:own-files
-done
 
 # Guards, one line each. Checked before any CLI call: the CLI also takes URLs,
 # `@git` and `@jj` as issue references, so a key must never reach it
@@ -374,15 +379,18 @@ own_write() {
 # ---------------------------------------------------------------------------
 has_profile_link() {
   local s="$1" prev
+  # Only ASCII code points are decoded: the pattern is ASCII, and decoding
+  # anything else can yield bytes a regex refuses — which would read as "no
+  # link". The match is a glob, which works on any bytes.
   repeat 3; do
     prev="$s"
-    s=${s//(#b)%([0-9A-Fa-f][0-9A-Fa-f])/${(#):-0x$match[1]}}
-    s=${s//(#b)\&\#[xX]([0-9A-Fa-f]##)\;/${(#):-0x$match[1]}}
-    s=${s//(#b)\&\#([0-9]##)\;/${(#)match[1]}}
+    s=${s//(#b)%([0-7][0-9A-Fa-f])/${(#):-0x$match[1]}}
+    s=${s//(#b)\&\#[xX]0#([0-7][0-9A-Fa-f]|[0-9A-Fa-f])\;/${(#):-0x$match[1]}}
+    s=${s//(#b)\&\#0#([0-9]|[1-9][0-9]|1[01][0-9]|12[0-7])\;/${(#)match[1]}}
     [[ "$s" == "$prev" ]] && break
   done
   s="${(L)s//\\/}"
-  [[ "$s" =~ 'linear\.app[^[:space:]]*profiles' ]]
+  [[ "$s" == *linear.app[^[:space:]]#profiles* ]]
 }
 
 status_allowed() { [[ -n "$1" && ( "$1" == "${PC_STATUS_IN_PROGRESS:-}" || "$1" == "${PC_STATUS_IN_REVIEW:-}" ) ]]; }
@@ -405,20 +413,23 @@ item_related()  { lin api 'query($id: String!) { issue(id: $id) { relations { no
                     | jq -er --arg r "$2" '.data.issue | ([.relations.nodes[] | select(.type == "related" and .relatedIssue.identifier == $r)] + [.inverseRelations.nodes[] | select(.type == "related" and .issue.identifier == $r)]) | length > 0'; }
 
 # Comments are confirmed by content, not by count: a new comment whose text is
-# the posted text. URLs are left out of the comparison, since Linear may turn
-# a profile URL into a mention. 0 posted, 1 nothing new, 2 something new but
-# not ours (or the read-back failed).
-NORMALISE='gsub("https?://[^[:space:]]+"; "") | gsub("[[:space:]]+"; " ") | trim'
+# the posted text, URLs left out (Linear turns a profile URL into a mention
+# and bare issue URLs into links). Linear may re-serialise the Markdown, so a
+# single new comment written by this CLI's own user counts too. 0 posted,
+# 1 nothing new, 2 something new that is not ours (or the read-back failed),
+# 3 the comments could not be read before posting.
+NORMALISE='gsub("https?://[^[:space:]]+"; "") | gsub("[[:space:]]+"; " ") | sub("^ "; "") | sub(" $"; "")'
 post_comment() { # <key> <file>
   local before after
   clear_err
   before=$(item_comments "$1") || return 3
   lin issue comment add "$1" --body-file "$2" --yes >/dev/null
   after=$(item_comments "$1") || return 2
-  jq -n --argjson b "$before" --argjson a "$after" --rawfile body "$2" '
+  jq -n --argjson b "$before" --argjson a "$after" --rawfile body "$2" --arg me "$ME_ID" '
     ($b | map(.id)) as $old | [$a[] | select(.id as $i | $old | index($i) | not)] as $new
     | if ($new | length) == 0 then 1
       elif any($new[]; (.body | '"$NORMALISE"') == ($body | '"$NORMALISE"')) then 0
+      elif $me != "" and ($new | length) == 1 and $new[0].user_id == $me then 0
       else 2 end' | read -r verdict
   return ${verdict:-2}
 }
