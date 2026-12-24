@@ -170,6 +170,11 @@ fi
 [[ -f "$run_dir/eligible.txt" ]] || { print -r -- "jira.sh: no eligible.txt in $run_dir" >&2; exit 1; }
 
 is_eligible() { grep -qxF "$1" "$run_dir/eligible.txt"; }
+# body_file comes from the agent-written queue, so it is untrusted. Compare
+# canonical paths (`:A` resolves `..` and symlinks) on both sides: a plain glob
+# lets `<run_dir>/../x` or a symlink out of the run dir through, and the run
+# dir itself may sit under a symlink (macOS /var -> /private/var).
+inside_run_dir() { [[ -f "$1" && "${1:A}" == "${run_dir:A}"/* ]]; }
 
 # ---------------------------------------------------------------------------
 # Neither CLI's exit code is evidence.
@@ -255,7 +260,7 @@ for f in "$run_dir"/jira-actions/*.jsonl; do
       comment)
         body_file=$(jq -r '.body_file // empty' <<<"$line")
         is_eligible "$key" || { jlog "REJECT comment: $key not eligible"; continue; }
-        if [[ ! -f "$body_file" || "$body_file" != "$run_dir"/* ]]; then
+        if ! inside_run_dir "$body_file"; then
           jlog "REJECT comment on $key: body_file outside the run dir or missing"; continue
         fi
         if dry; then
@@ -433,7 +438,7 @@ for f in "$run_dir"/jira-actions/*.jsonl; do
         body_file=$(jq -r '.body_file // empty' <<<"$line")
         mode=$(jq -r '.mode // "hitl"' <<<"$line")
         relates=$(jq -r '.relates_to // empty' <<<"$line")
-        if [[ -z "$title" || ! -f "$body_file" || "$body_file" != "$run_dir"/* ]]; then
+        if [[ -z "$title" ]] || ! inside_run_dir "$body_file"; then
           jlog "REJECT create-slice: missing title or body_file outside the run dir"; continue
         fi
         if [[ -n "$relates" ]] && ! is_eligible "$relates"; then

@@ -10,7 +10,9 @@
 # Usage: tests/replay-once.sh
 # It runs the suite against trackers/jira.sh (must pass), then against a copy
 # with the ledger check disabled (must fail) — the mutation check that shows
-# the tests cover the fix and not just the happy path.
+# the tests cover the fix and not just the happy path. A second mutant puts
+# back the plain glob check on body_file, which `<run_dir>/../x` and a symlink
+# out of the run dir both pass.
 
 set -uo pipefail
 HERE="${0:A:h}"
@@ -46,6 +48,8 @@ STUB
 if [[ "$1 $2" == "issue comment" ]]; then
   print -r -- "comment $3 $(cat "$5")" >>$SB/calls
   [[ -e $SB/fail ]] || print -r -- $(( $(<$SB/comments) + 1 )) >$SB/comments
+elif [[ "$1 $2" == "issue create" ]]; then
+  print -r -- "create $*" >>$SB/calls
 fi
 STUB
   print -r -- '#!/bin/zsh' >"$sb/bin/gh"
@@ -59,12 +63,12 @@ run_suite() { # <jira.sh to test>
   make_stubs "$sb"
   export SB="$sb" PATH="$sb/bin:$PATH" PC_CHECKOUT="$sb/checkout" PC_TRACKER_EMAIL=me@example.com \
          PC_TRACKER_USER=me PC_STATUS_IN_PROGRESS="In Progress" PC_STATUS_IN_REVIEW="In Review" \
-         PC_REPO=org/repo PC_EXCLUDE_LABELS=hitl
+         PC_REPO=org/repo PC_EXCLUDE_LABELS=hitl PC_TRACKER_PARENT=EXP-0
   unset PAPERCUTS_DRY_JIRA
   print -r -- "EXP-1" >"$run/eligible.txt"
   local q="$run/jira-actions/EXP-1.jsonl"
   replay() { zsh "$jira" replay "$run" >/dev/null 2>&1; }
-  calls() { grep -c "^$1 " "$sb/calls" 2>/dev/null || print 0; }
+  calls() { local n; n=$(grep -c "^$1 " "$sb/calls" 2>/dev/null); print -r -- "${n:-0}"; }
 
   print -r -- "morning" >"$run/comments/EXP-1.md"
   { print -r -- '{"action":"comment","key":"EXP-1","body_file":"'$run'/comments/EXP-1.md"}'
@@ -97,6 +101,16 @@ run_suite() { # <jira.sh to test>
   rm "$sb/fail"; replay
   check "posted once the tracker recovers" 4 "$(<$sb/comments)"
 
+  print -r -- "body_file outside the run dir is rejected (the queue is untrusted)"
+  print -r -- "outside" >"$sb/outside.md"
+  ln -s "$sb/outside.md" "$run/comments/escape.md"
+  { print -r -- '{"action":"comment","key":"EXP-1","body_file":"'$run'/../outside.md"}'
+    print -r -- '{"action":"comment","key":"EXP-1","body_file":"'$run'/comments/escape.md"}'
+    print -r -- '{"action":"create-slice","title":"t","body_file":"'$run'/../outside.md"}'; } >>"$q"
+  replay
+  check "no comment from a file outside the run dir" 0 "$(grep -c 'comment EXP-1 outside' $sb/calls)"
+  check "no slice from a file outside the run dir" 0 "$(calls create)"
+
   rm -rf "$sb"
 }
 
@@ -112,5 +126,13 @@ fails=0
 run_suite "$mutant"
 mutant_fails=$fails
 
-print -r -- "real failures: $real_fails, mutant failures: $mutant_fails"
-(( real_fails == 0 && mutant_fails > 0 ))
+print -r -- "== mutant: body_file checked with a plain glob (must FAIL)"
+mutant2="$(mktemp -d)/jira.sh"
+sed 's/^inside_run_dir() .*/inside_run_dir() { [[ -f "$1" \&\& "$1" == "$run_dir"\/* ]]; }/' "$REAL" >"$mutant2"
+cmp -s "$REAL" "$mutant2" && { print -r -- "mutation did not apply"; exit 2; }
+fails=0
+run_suite "$mutant2"
+mutant2_fails=$fails
+
+print -r -- "real failures: $real_fails, mutant failures: $mutant_fails, glob mutant failures: $mutant2_fails"
+(( real_fails == 0 && mutant_fails > 0 && mutant2_fails > 0 ))
